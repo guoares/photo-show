@@ -10,10 +10,13 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.guoares.photoshow.domain.model.ClockPosition
+import com.guoares.photoshow.domain.model.FilterCombineMode
 import com.guoares.photoshow.domain.model.NightSleepMode
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import com.guoares.photoshow.domain.model.PortraitDisplayMode
 import com.guoares.photoshow.domain.model.SlideshowOrder
 import com.guoares.photoshow.domain.model.SlideshowSettings
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -28,8 +31,14 @@ class SettingsRepository(private val context: Context) {
             order = enumValueOrDefault(prefs[KEY_ORDER], SlideshowOrder.SHUFFLE),
             kenBurnsEnabled = prefs[KEY_KEN_BURNS] ?: true,
             portraitMode = enumValueOrDefault(prefs[KEY_PORTRAIT_MODE], PortraitDisplayMode.BLUR_AMBIENT),
+            photoQualityMode = enumValueOrDefault(prefs[KEY_PHOTO_QUALITY], PhotoQualityMode.BALANCED_HD),
+            videoPlaybackMode = enumValueOrDefault(prefs[KEY_VIDEO_PLAYBACK_MODE], VideoPlaybackMode.TRANSCODE_FIRST),
             videoMuted = prefs[KEY_VIDEO_MUTED] ?: false,
             maxVideoSeconds = prefs[KEY_MAX_VIDEO_SECONDS] ?: 180,
+            filterStartDate = prefs[KEY_FILTER_START_DATE] ?: "",
+            filterEndDate = prefs[KEY_FILTER_END_DATE] ?: "",
+            filterCombineMode = enumValueOrDefault(prefs[KEY_FILTER_COMBINE_MODE], FilterCombineMode.INTERSECT_DIMENSIONS),
+            filterPeopleMatchAll = prefs[KEY_FILTER_PEOPLE_MATCH_ALL] ?: false,
             keepScreenOn = prefs[KEY_KEEP_SCREEN_ON] ?: true,
             clockPosition = enumValueOrDefault(prefs[KEY_CLOCK_POS], ClockPosition.TOP_RIGHT),
             use24HourClock = prefs[KEY_24H_CLOCK] ?: true,
@@ -60,8 +69,14 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_ORDER] = next.order.name
             prefs[KEY_KEN_BURNS] = next.kenBurnsEnabled
             prefs[KEY_PORTRAIT_MODE] = next.portraitMode.name
+            prefs[KEY_PHOTO_QUALITY] = next.photoQualityMode.name
+            prefs[KEY_VIDEO_PLAYBACK_MODE] = next.videoPlaybackMode.name
             prefs[KEY_VIDEO_MUTED] = next.videoMuted
             prefs[KEY_MAX_VIDEO_SECONDS] = next.maxVideoSeconds
+            prefs[KEY_FILTER_START_DATE] = next.filterStartDate.trim()
+            prefs[KEY_FILTER_END_DATE] = next.filterEndDate.trim()
+            prefs[KEY_FILTER_COMBINE_MODE] = next.filterCombineMode.name
+            prefs[KEY_FILTER_PEOPLE_MATCH_ALL] = next.filterPeopleMatchAll
             prefs[KEY_KEEP_SCREEN_ON] = next.keepScreenOn
             prefs[KEY_CLOCK_POS] = next.clockPosition.name
             prefs[KEY_24H_CLOCK] = next.use24HourClock
@@ -93,8 +108,14 @@ class SettingsRepository(private val context: Context) {
         private val KEY_ORDER = stringPreferencesKey("slideshow_order")
         private val KEY_KEN_BURNS = booleanPreferencesKey("ken_burns_enabled")
         private val KEY_PORTRAIT_MODE = stringPreferencesKey("portrait_mode")
+        private val KEY_PHOTO_QUALITY = stringPreferencesKey("photo_quality_mode")
+        private val KEY_VIDEO_PLAYBACK_MODE = stringPreferencesKey("video_playback_mode")
         private val KEY_VIDEO_MUTED = booleanPreferencesKey("video_muted")
         private val KEY_MAX_VIDEO_SECONDS = intPreferencesKey("max_video_seconds")
+        private val KEY_FILTER_START_DATE = stringPreferencesKey("filter_start_date")
+        private val KEY_FILTER_END_DATE = stringPreferencesKey("filter_end_date")
+        private val KEY_FILTER_COMBINE_MODE = stringPreferencesKey("filter_combine_mode")
+        private val KEY_FILTER_PEOPLE_MATCH_ALL = booleanPreferencesKey("filter_people_match_all")
         private val KEY_KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         private val KEY_CLOCK_POS = stringPreferencesKey("clock_position")
         private val KEY_24H_CLOCK = booleanPreferencesKey("use_24h_clock")

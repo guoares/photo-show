@@ -20,6 +20,7 @@ import com.guoares.photoshow.data.connector.LocalFolderConnector
 import com.guoares.photoshow.data.connector.StreamHandle
 import com.guoares.photoshow.data.local.MediaItemEntity
 import com.guoares.photoshow.domain.model.MediaType
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import okio.buffer
 import okio.source
 import java.io.ByteArrayInputStream
@@ -28,12 +29,13 @@ import java.io.FilterInputStream
 
 data class MediaImageRequest(
     val item: MediaItemEntity,
-    val preferThumbnail: Boolean = false
+    val preferThumbnail: Boolean = false,
+    val photoQuality: PhotoQualityMode = PhotoQualityMode.BALANCED_HD
 )
 
 class MediaImageKeyer : Keyer<MediaImageRequest> {
     override fun key(data: MediaImageRequest, options: Options): String {
-        val mode = if (data.preferThumbnail) "thumb" else "full"
+        val mode = if (data.preferThumbnail) "thumb" else "disp_${data.photoQuality.name}"
         return "media_${data.item.id}_${data.item.modifiedAt}_$mode"
     }
 }
@@ -69,7 +71,7 @@ class ConnectorCoilFetcher(
 
         if (handle == null) {
             if (item.mediaType == MediaType.VIDEO) return null
-            handle = connector.openMediaStream(item)
+            handle = connector.openDisplayImageStream(item, request.photoQuality)
         }
 
         val stream = object : FilterInputStream(handle.inputStream) {

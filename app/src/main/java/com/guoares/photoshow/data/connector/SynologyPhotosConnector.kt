@@ -237,6 +237,30 @@ class SynologyPhotosConnector(
         }.getOrNull()
     }
 
+    override suspend fun openDisplayImageStream(
+        item: MediaItemEntity,
+        quality: com.guoares.photoshow.domain.model.PhotoQualityMode
+    ): StreamHandle {
+        val currentSid = ensureSid()
+        if (item.mediaType == MediaType.VIDEO || quality == com.guoares.photoshow.domain.model.PhotoQualityMode.ORIGINAL) {
+            val url = "$baseUrl/webapi/entry.cgi".toHttpUrl().newBuilder()
+                .addQueryParameter("api", "SYNO.Foto.Download")
+                .addQueryParameter("version", "2")
+                .addQueryParameter("method", "download")
+                .addQueryParameter("item_id", "[${item.remoteId}]")
+                .addQueryParameter("_sid", currentSid)
+                .build()
+                .toString()
+            return HttpClientFactory.openHttpStream(client = client, url = url)
+        }
+        if (quality == com.guoares.photoshow.domain.model.PhotoQualityMode.DATA_SAVER_PROXY) {
+            val mUrl = buildThumbnailUrl(item.remoteId, item.extraMeta, "m", currentSid)
+            runCatching { return HttpClientFactory.openHttpStream(client = client, url = mUrl) }
+        }
+        val xlUrl = buildThumbnailUrl(item.remoteId, item.extraMeta, "xl", currentSid)
+        return HttpClientFactory.openHttpStream(client = client, url = xlUrl)
+    }
+
     override suspend fun openMediaStream(
         item: MediaItemEntity,
         offset: Long,

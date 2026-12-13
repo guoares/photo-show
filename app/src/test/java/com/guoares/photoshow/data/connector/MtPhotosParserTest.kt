@@ -1,8 +1,11 @@
 package com.guoares.photoshow.data.connector
 
+import com.guoares.photoshow.data.local.SelectedFolderEntity
 import com.guoares.photoshow.domain.model.MediaType
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import com.guoares.photoshow.domain.model.SourceCredentials
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -79,15 +82,15 @@ class MtPhotosParserTest {
         val people = MtPhotosParser.parsePeopleList(
             """
             [
-              {"id": 1, "name": "", "fileNum": 52, "isHide": false},
-              {"id": 2, "name": "路人甲", "fileNum": 10, "isHide": true},
-              {"id": 3, "name": "爸爸", "fileNum": 180, "isHide": false}
+              {"id": 1, "name": "", "fileNums": 52, "isHide": false},
+              {"id": 2, "name": "路人甲", "fileNums": 10, "isHide": true},
+              {"id": 3, "name": "爸爸", "fileNums": 180, "isHide": false}
             ]
             """.trimIndent()
         )
-        assertEquals(2, people.size)
-        assertEquals("未命名人物 #1", people[0].name)
-        assertEquals("爸爸", people[1].name)
+        assertEquals(1, people.size)
+        assertEquals("爸爸", people[0].name)
+        assertEquals(180, people[0].fileNum)
 
         val addresses = MtPhotosParser.parseAddressList(
             """
@@ -247,5 +250,251 @@ class MtPhotosParserTest {
         val meta = MtPhotosItemMeta(md5 = "m123", albumId = 8L, shareKey = "k9", fileType = "HEIC")
         val encoded = MtPhotosParser.encodeItemMeta(meta)
         assertEquals(meta, MtPhotosParser.parseItemMeta(encoded))
+    }
+
+    @Test
+    fun `parses real v1_59_1 timeline object with m key, extra map, and timelineMonth month-keyed map`() {
+        val timelineResp = """
+            {
+              "list": [
+                {"m": "2026-01", "year": 2026, "month": 1, "count": 42},
+                {"m": "2025-12", "year": 2025, "month": 12, "count": 18}
+              ],
+              "extra": {
+                "2026-01": {
+                  "result": [
+                    {
+                      "day": "2026-01-10",
+                      "list": [{"id": 1, "MD5": "m1", "width": 4000, "height": 3000, "R": 90}],
+                      "ids": [1, 2, 3]
+                    }
+                  ],
+                  "duplicateFiles": {"dup": [99]}
+                }
+              }
+            }
+        """.trimIndent()
+        val months = MtPhotosParser.parseTimelineMonths(timelineResp)
+        assertEquals(2, months.size)
+        assertEquals("2026-01", months[0].month)
+        assertEquals(42, months[0].count)
+        assertEquals("2025-12", months[1].month)
+
+        val extra = MtPhotosParser.parseTimelineExtra(timelineResp)
+        assertTrue(extra.containsKey("2026-01"))
+        val extraRefs = extra["2026-01"]!!
+        assertEquals(listOf(1L, 2L, 3L), extraRefs.map { it.id })
+        assertEquals("m1", extraRefs[0].md5)
+        assertEquals(3000, extraRefs[0].width)
+        assertEquals(4000, extraRefs[0].height)
+
+        val monthMapResp = """
+            {
+              "2026-01": {
+                "result": [
+                  {
+                    "day": "2026-01-15",
+                    "list": [
+                      {"id": 10, "MD5": "m10", "fileType": "JPEG", "width": 1920, "height": 1080}
+                    ],
+                    "ids": [10, 11, 12]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val monthRefs = MtPhotosParser.parseGroupedOrFlatFileRefs(monthMapResp)
+        assertEquals(listOf(10L, 11L, 12L), monthRefs.map { it.id })
+        assertEquals("m10", monthRefs[0].md5)
+    }
+
+    @Test
+    fun `parses folderFiles list+ids, top-level folders array, timeline count, and md5 media fallback`() {
+        val folderFilesResp = """
+            {
+              "result": [
+                {
+                  "day": "2026-08-01",
+                  "list": [{"id": 50, "MD5": "m50", "R": 270, "width": 1920, "height": 1080}],
+                  "ids": [50, 51]
+                }
+              ],
+              "totalCount": 2,
+              "duplicateFiles": {}
+            }
+        """.trimIndent()
+        val folderRefs = MtPhotosParser.parseGroupedOrFlatFileRefs(folderFilesResp)
+        assertEquals(listOf(50L, 51L), folderRefs.map { it.id })
+        assertEquals(1080, folderRefs[0].width)
+        assertEquals(1920, folderRefs[0].height)
+
+        val topArrayFolders = """[{"id": 7, "name": "旅行", "subFileNum": 25}]"""
+        val folderPage = MtPhotosParser.parseFolderPage(topArrayFolders)
+        assertEquals(1, folderPage.folders.size)
+        assertEquals(7L, folderPage.folders[0].id)
+        assertEquals("旅行", folderPage.folders[0].name)
+
+        assertEquals(12480, MtPhotosParser.parseTimelineCount("""{"count": 12480}"""))
+        assertEquals(
+            MediaType.PHOTO,
+            MtPhotosParser.detectMediaType(fileName = "", fileType = "", durationSec = null, hasMd5 = true)
+        )
+        assertEquals(
+            "50.jpg",
+            MtPhotosParser.inferDisplayFileName(50L, "", "IMAGE", MediaType.PHOTO)
+        )
+        assertEquals(
+            "60.mp4",
+            MtPhotosParser.inferDisplayFileName(60L, "", "VIDEO", MediaType.VIDEO)
+        )
+    }
+
+    @Test
+    fun `builds quality-tiered photo URLs for DATA_SAVER_PROXY, BALANCED_HD, and GIF`() {
+        val base = "http://192.168.1.10:8063"
+
+        val hdJpg = MtPhotosParser.buildPhotoUrls(
+            base, "10", "m10", "photo.jpg", "JPEG", "a1", sdkInt = 33, quality = PhotoQualityMode.BALANCED_HD
+        )
+        assertEquals(
+            listOf(
+                "$base/gateway/file/10/m10?auth_code=a1&type=hd",
+                "$base/gateway/file/10/m10?auth_code=a1&type=proxy",
+                "$base/gateway/file/10/m10?auth_code=a1&type=ori"
+            ),
+            hdJpg
+        )
+
+        val proxyJpg = MtPhotosParser.buildPhotoUrls(
+            base, "10", "m10", "photo.jpg", "JPEG", "a1", sdkInt = 33, quality = PhotoQualityMode.DATA_SAVER_PROXY
+        )
+        assertEquals(
+            listOf(
+                "$base/gateway/file/10/m10?auth_code=a1&type=proxy",
+                "$base/gateway/file/10/m10?auth_code=a1&type=hd",
+                "$base/gateway/file/10/m10?auth_code=a1&type=ori"
+            ),
+            proxyJpg
+        )
+
+        val hdGif = MtPhotosParser.buildPhotoUrls(
+            base, "11", "m11", "anim.gif", "GIF", "a1", sdkInt = 33, quality = PhotoQualityMode.BALANCED_HD
+        )
+        assertEquals(
+            listOf(
+                "$base/gateway/file/11/m11?auth_code=a1&type=ori",
+                "$base/gateway/file/11/m11?auth_code=a1&type=hd"
+            ),
+            hdGif
+        )
+    }
+
+    @Test
+    fun `parses lightweight fileInfo metadata with gpsInfo and rotation swap`() {
+        val meta = MtPhotosParser.parseFileDetailMetadata(
+            """
+            {
+              "id": 99,
+              "tokenAt": "2025-10-03T15:30:00Z",
+              "width": 4000,
+              "height": 3000,
+              "m_rotate": 90,
+              "gpsInfo": {
+                "country": "中国",
+                "province": "浙江省",
+                "city": "杭州市",
+                "district": "西湖区"
+              }
+            }
+            """.trimIndent()
+        )
+        assertNotNull(meta)
+        assertTrue(meta!!.takenAtMs > 0L)
+        assertEquals(3000, meta.width)
+        assertEquals(4000, meta.height)
+        assertEquals("浙江省 · 杭州市 · 西湖区", meta.locationText)
+    }
+
+    @Test
+    fun `partitions selected targets, builds searchV2 payload, and intersects ref sets`() {
+        val folders = listOf(
+            SelectedFolderEntity("1", "s1", MtPhotosParser.PREFIX_PERSON + "7", MtPhotosParser.PREFIX_PERSON + "7", "宝宝"),
+            SelectedFolderEntity("2", "s1", MtPhotosParser.PREFIX_PERSON + "9", MtPhotosParser.PREFIX_PERSON + "9", "妈妈"),
+            SelectedFolderEntity("3", "s1", MtPhotosParser.PREFIX_LOC_CITY + "杭州市", MtPhotosParser.PREFIX_LOC_CITY + "杭州市", "杭州"),
+            SelectedFolderEntity("4", "s1", MtPhotosParser.PREFIX_LOC_COUNTRY + "JP:日本", MtPhotosParser.PREFIX_LOC_COUNTRY + "JP:日本", "日本"),
+            SelectedFolderEntity("5", "s1", MtPhotosParser.PREFIX_ALBUM + "18", MtPhotosParser.PREFIX_ALBUM + "18", "精选"),
+            SelectedFolderEntity("6", "s1", MtPhotosParser.PREFIX_FOLDER + "42", MtPhotosParser.PREFIX_FOLDER + "42", "DCIM", includeSubfolders = true),
+            SelectedFolderEntity("7", "s1", MtPhotosParser.PREFIX_MONTH + "2025-05", MtPhotosParser.PREFIX_MONTH + "2025-05", "2025-05")
+        )
+        val dims = MtPhotosParser.partitionSelectedTargets(folders)
+        assertEquals(listOf(7L, 9L), dims.peopleIds)
+        assertEquals(2, dims.locations.size)
+        assertEquals("杭州市", dims.locations[0].cityOrLabel)
+        assertFalse(dims.locations[0].isCountry)
+        assertTrue(dims.locations[1].isCountry)
+        assertEquals("JP", dims.locations[1].countryCode)
+        assertEquals(listOf(18L), dims.albumIds)
+        assertEquals(listOf(42L to true), dims.folderTargets)
+        assertEquals(listOf("2025-05"), dims.months)
+
+        val payloadOr = MtPhotosParser.buildSearchV2Payload(
+            MtPhotosSearchCriteria(
+                startDateMs = 1735689600000L,
+                endDateMs = 1767225599999L,
+                peopleIds = dims.peopleIds,
+                peopleMatchAll = false,
+                albumIds = dims.albumIds,
+                placeL2 = "杭州市",
+                photosOnly = true
+            )
+        )
+        assertTrue(payloadOr.contains("\"tokenAtStart\":1735689600000"))
+        assertTrue(payloadOr.contains("\"tokenAtEnd\":1767225599999"))
+        assertTrue(payloadOr.contains("\"people\":[7,9]"))
+        assertTrue(payloadOr.contains("\"peopleUseOr\":true"))
+        assertTrue(payloadOr.contains("\"placeL2\":\"杭州市\""))
+        assertTrue(payloadOr.contains("\"fileType\":\"image\""))
+
+        val payloadAnd = MtPhotosParser.buildSearchV2Payload(
+            MtPhotosSearchCriteria(
+                peopleIds = dims.peopleIds,
+                peopleMatchAll = true
+            )
+        )
+        assertTrue(payloadAnd.contains("\"peopleUseOr\":false"))
+
+        val setA = listOf(MtFileRefDto(id = 1L, md5 = "m1"), MtFileRefDto(id = 2L), MtFileRefDto(id = 3L))
+        val setB = listOf(MtFileRefDto(id = 2L, fileName = "b.jpg", tokenAtMs = 12345L), MtFileRefDto(id = 3L), MtFileRefDto(id = 4L))
+        val setC = listOf(MtFileRefDto(id = 2L, md5 = "m2"), MtFileRefDto(id = 5L))
+        val common = MtPhotosParser.intersectRefSets(listOf(setA, setB, setC))
+        assertEquals(1, common.size)
+        assertEquals(2L, common[0].id)
+        assertEquals("m2", common[0].md5)
+        assertEquals("b.jpg", common[0].fileName)
+        assertEquals(12345L, common[0].tokenAtMs)
+    }
+
+    @Test
+    fun `parsePeopleList reads fileNums with fallbacks and excludes unnamed or hidden people`() {
+        val raw = """
+            [
+              {"id": 10, "name": "郭忆寒", "fileNums": 256, "cover": "md5a", "isHide": false},
+              {"id": 11, "name": " 郭忆阳 ", "fileNums": "48", "cover": "md5b", "isHide": false},
+              {"id": 12, "name": "叶子", "fileNum": 95, "isHide": false},
+              {"id": 13, "name": "郭彦明", "file_nums": 14, "isHide": false},
+              {"id": 14, "name": "景仰英", "count": 7, "isHide": false},
+              {"id": 15, "name": "", "fileNums": 33, "isHide": false},
+              {"id": 16, "name": null, "fileNums": 21, "isHide": false},
+              {"id": 17, "name": "   ", "fileNums": 19, "isHide": false},
+              {"id": 18, "fileNums": 11, "isHide": false},
+              {"id": 19, "name": "隐藏人物1", "fileNums": 88, "isHide": true},
+              {"id": 20, "name": "隐藏人物2", "fileNums": 66, "is_hide": true}
+            ]
+        """.trimIndent()
+        val parsed = MtPhotosParser.parsePeopleList(raw)
+        assertEquals(5, parsed.size)
+        assertEquals(listOf("郭忆寒", "郭忆阳", "叶子", "郭彦明", "景仰英"), parsed.map { it.name })
+        assertEquals(listOf(256, 48, 95, 14, 7), parsed.map { it.fileNum })
+        assertEquals("md5a", parsed[0].cover)
     }
 }

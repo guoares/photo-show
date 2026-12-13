@@ -5,6 +5,7 @@ import android.location.Geocoder
 import androidx.exifinterface.media.ExifInterface
 import com.guoares.photoshow.data.connector.ConnectorRegistry
 import com.guoares.photoshow.data.connector.HttpClientFactory
+import com.guoares.photoshow.data.connector.MtPhotosConnector
 import com.guoares.photoshow.data.local.GeoCacheDao
 import com.guoares.photoshow.data.local.GeoCacheEntity
 import com.guoares.photoshow.data.local.MediaItemDao
@@ -23,6 +24,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class ExifAndGeoExtractor(
     private val context: Context,
@@ -32,11 +34,34 @@ class ExifAndGeoExtractor(
     private val httpClientFactory: HttpClientFactory
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val inFlightIds = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun enrichIfNeeded(item: MediaItemEntity): MediaItemEntity = withContext(Dispatchers.IO) {
         if (item.exifLoaded || item.mediaType != MediaType.PHOTO) return@withContext item
+        if (!inFlightIds.add(item.id)) return@withContext item
+        try {
+            val connector = connectorRegistry.getConnector(item.sourceId) ?: return@withContext item
 
-        val connector = connectorRegistry.getConnector(item.sourceId) ?: return@withContext item
+        val lightweight = runCatching { connector.fetchLightweightMetadata(item) }.getOrNull()
+        if (lightweight != null) {
+            val nextTakenAt = if (lightweight.takenAtMs > 0L) lightweight.takenAtMs else item.takenAt
+            val nextLocation = lightweight.locationText?.takeIf { it.isNotBlank() } ?: item.locationText
+            val nextWidth = if (lightweight.width > 0) lightweight.width else item.width
+            val nextHeight = if (lightweight.height > 0) lightweight.height else item.height
+            mediaItemDao.updateExifAndGeo(item.id, nextTakenAt, nextLocation, nextWidth, nextHeight)
+            return@withContext item.copy(
+                takenAt = nextTakenAt,
+                locationText = nextLocation,
+                width = nextWidth,
+                height = nextHeight,
+                exifLoaded = true
+            )
+        }
+        if (connector is MtPhotosConnector) {
+            mediaItemDao.updateExifAndGeo(item.id, item.takenAt, item.locationText, item.width, item.height)
+            return@withContext item.copy(exifLoaded = true)
+        }
+
         val headerBytes = runCatching {
             connector.openMediaStream(item, offset = 0L, length = 262_144L).use { handle ->
                 val out = ByteArrayOutputStream()
@@ -94,14 +119,17 @@ class ExifAndGeoExtractor(
             }
         }
 
-        mediaItemDao.updateExifAndGeo(item.id, takenAt, locationText, width, height)
-        item.copy(
-            takenAt = takenAt,
-            width = width,
-            height = height,
-            locationText = locationText,
-            exifLoaded = true
-        )
+            mediaItemDao.updateExifAndGeo(item.id, takenAt, locationText, width, height)
+            item.copy(
+                takenAt = takenAt,
+                width = width,
+                height = height,
+                locationText = locationText,
+                exifLoaded = true
+            )
+        } finally {
+            inFlightIds.remove(item.id)
+        }
     }
 
     private suspend fun resolveLocationName(lat: Double, lon: Double): String? {

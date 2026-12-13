@@ -1,6 +1,8 @@
 package com.guoares.photoshow.data.connector
 
+import com.guoares.photoshow.data.local.SelectedFolderEntity
 import com.guoares.photoshow.domain.model.MediaType
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import com.guoares.photoshow.domain.model.SourceCredentials
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -11,6 +13,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
@@ -18,6 +21,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -144,6 +149,34 @@ data class MtShareHomepageVisitDto(
     val msg: String? = null
 )
 
+data class MtLocationTarget(
+    val rawPath: String,
+    val isCountry: Boolean,
+    val countryCode: String,
+    val cityOrLabel: String
+)
+
+data class MtSelectedDimensions(
+    val peopleIds: List<Long> = emptyList(),
+    val locations: List<MtLocationTarget> = emptyList(),
+    val albumIds: List<Long> = emptyList(),
+    val folderTargets: List<Pair<Long, Boolean>> = emptyList(),
+    val months: List<String> = emptyList(),
+    val hasWholeRoot: Boolean = false
+)
+
+data class MtPhotosSearchCriteria(
+    val startDateMs: Long? = null,
+    val endDateMs: Long? = null,
+    val peopleIds: List<Long> = emptyList(),
+    val peopleMatchAll: Boolean = false,
+    val albumIds: List<Long> = emptyList(),
+    val placeL0: String? = null,
+    val placeL1: String? = null,
+    val placeL2: String? = null,
+    val photosOnly: Boolean = false
+)
+
 object MtPhotosParser {
     const val DEFAULT_PORT = 8063
 
@@ -179,10 +212,14 @@ object MtPhotosParser {
         "dng", "raw", "cr2", "cr3", "arw", "nef", "raf", "orf", "rw2", "pef", "srw"
     )
     private val VIDEO_TYPE_TOKENS = setOf(
-        "video", "mp4", "mov", "mkv", "webm", "m4v", "3gp", "ts", "avi", "flv", "mts", "m2ts", "wmv"
+        "video", "mp4", "mov", "mkv", "webm", "m4v", "3gp", "ts", "avi",
+        "flv", "mts", "m2ts", "wmv", "mpg", "mpeg", "rmvb", "asf", "vob",
+        "f4v", "ogv", "qt", "hevc", "h264", "h265"
     )
     private val PHOTO_TYPE_TOKENS = setOf(
-        "image", "photo", "jpeg", "jpg", "png", "webp", "gif", "bmp", "heic", "heif", "livephotos"
+        "image", "photo", "jpeg", "jpg", "png", "webp", "gif", "bmp", "heic", "heif",
+        "live", "livephoto", "livephotos", "motion", "motionphoto", "tif", "tiff",
+        "avif", "jxl", "jfif"
     ) + RAW_EXTENSIONS
 
     private val DATE_TIME_SPACE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
@@ -322,22 +359,39 @@ object MtPhotosParser {
     }
 
     fun parseAlbums(body: String): List<MtAlbumDto> {
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return emptyList()
+        val arr = extractArrayOrField(body, "list", "result") ?: return emptyList()
         return arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
             val id = obj.longVal("id") ?: return@mapNotNull null
             val name = obj.str("name").ifBlank { "未命名相册 #$id" }
-            val count = obj.intVal("count") ?: 0
+            val count = obj.intVal("count")
+                ?: obj.intVal("fileNums")
+                ?: obj.intVal("fileNum")
+                ?: 0
             val cover = obj.str("cover")
             MtAlbumDto(id = id, name = name, count = count, cover = cover)
         }
     }
 
     fun parseFolderPage(body: String): MtFolderPageDto {
-        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-            ?: return MtFolderPageDto()
-        val currentPath = root.str("path")
-        val folders = (root["folderList"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val element = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return MtFolderPageDto()
+        val currentPath: String
+        val folderArray: JsonArray?
+        val fileArray: JsonArray?
+        when (element) {
+            is JsonArray -> {
+                currentPath = ""
+                folderArray = element
+                fileArray = null
+            }
+            is JsonObject -> {
+                currentPath = element.str("path")
+                folderArray = (element["folderList"] as? JsonArray) ?: (element["list"] as? JsonArray)
+                fileArray = element["fileList"] as? JsonArray
+            }
+            else -> return MtFolderPageDto()
+        }
+        val folders = folderArray.orEmpty().mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
             val id = obj.longVal("id") ?: return@mapNotNull null
             val name = obj.str("name").ifBlank { "文件夹 #$id" }
@@ -346,7 +400,7 @@ object MtPhotosParser {
             val mtime = parseTimestampMs(obj.str("mtime"))
             MtFolderItemDto(id = id, name = name, path = path, subFileNum = subNum, mtimeMs = mtime)
         }
-        val files = (root["fileList"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val files = fileArray.orEmpty().mapNotNull { el ->
             (el as? JsonObject)?.let(::parseFileRefObject)
         }
         return MtFolderPageDto(path = currentPath, folders = folders, files = files)
@@ -354,65 +408,86 @@ object MtPhotosParser {
 
     fun parseGroupedOrFlatFileRefs(body: String): List<MtFileRefDto> {
         val element = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
-        val result = ArrayList<MtFileRefDto>()
-        val seenIds = HashSet<Long>()
+        return parseGroupedOrFlatFileRefsElement(element)
+    }
 
-        fun addObj(obj: JsonObject) {
-            val ref = parseFileRefObject(obj) ?: return
-            if (seenIds.add(ref.id)) {
-                result.add(ref)
-            }
+    fun parseGroupedOrFlatFileRefsElement(element: JsonElement): List<MtFileRefDto> {
+        val byId = LinkedHashMap<Long, MtFileRefDto>()
+
+        fun addRef(ref: MtFileRefDto) {
+            val existing = byId[ref.id]
+            byId[ref.id] = if (existing == null) ref else mergeRefs(existing, ref)
         }
 
-        fun collectArray(arr: JsonArray) {
-            for (el in arr) {
-                val obj = el as? JsonObject ?: continue
-                val nestedFiles = obj["files"] as? JsonArray
-                if (nestedFiles != null) {
-                    for (fileEl in nestedFiles) {
-                        val fileObj = fileEl as? JsonObject ?: continue
-                        addObj(fileObj)
+        fun collectElement(el: JsonElement) {
+            when (el) {
+                is JsonPrimitive -> {
+                    el.longOrNull?.let { id -> addRef(MtFileRefDto(id = id)) }
+                }
+                is JsonArray -> {
+                    for (item in el) {
+                        collectElement(item)
                     }
-                } else {
-                    addObj(obj)
                 }
+                is JsonObject -> {
+                    val hasGroupArrays = (el["list"] is JsonArray) ||
+                        (el["files"] is JsonArray) ||
+                        (el["ids"] is JsonArray)
+                    val hasDirectFileMd5 = el.str("MD5").isNotBlank() || el.str("md5").isNotBlank()
+                    val resultArr = el["result"] as? JsonArray
+                    val fileListArr = el["fileList"] as? JsonArray
+
+                    when {
+                        hasGroupArrays && !hasDirectFileMd5 -> {
+                            (el["list"] as? JsonArray)?.let(::collectElement)
+                            (el["files"] as? JsonArray)?.let(::collectElement)
+                            (el["ids"] as? JsonArray)?.let(::collectElement)
+                        }
+                        resultArr != null -> collectElement(resultArr)
+                        fileListArr != null -> collectElement(fileListArr)
+                        el.longVal("id") != null || el.longVal("fileId") != null -> {
+                            parseFileRefObject(el)?.let(::addRef)
+                        }
+                        else -> {
+                            for ((key, value) in el.entries) {
+                                if (key == "duplicateFiles") continue
+                                if (value is JsonObject || value is JsonArray) {
+                                    collectElement(value)
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> Unit
             }
         }
 
-        when (element) {
-            is JsonArray -> collectArray(element)
-            is JsonObject -> {
-                val resultArr = element["result"] as? JsonArray
-                val listArr = element["list"] as? JsonArray
-                val fileListArr = element["fileList"] as? JsonArray
-                when {
-                    resultArr != null -> collectArray(resultArr)
-                    listArr != null -> collectArray(listArr)
-                    fileListArr != null -> collectArray(fileListArr)
-                    element.longVal("id") != null -> addObj(element)
-                }
-            }
-            else -> Unit
-        }
-        return result
+        collectElement(element)
+        return byId.values.toList()
     }
 
     fun parsePeopleList(body: String): List<MtPersonDto> {
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return emptyList()
+        val arr = extractArrayOrField(body, "list", "result") ?: return emptyList()
         return arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            val isHide = obj.boolVal("isHide") ?: false
+            val isHide = obj.boolVal("isHide") ?: obj.boolVal("is_hide") ?: false
             if (isHide) return@mapNotNull null
             val id = obj.longVal("id") ?: return@mapNotNull null
-            val name = obj.str("name").ifBlank { "未命名人物 #$id" }
-            val fileNum = obj.intVal("fileNum") ?: 0
+            val name = obj.str("name").trim()
+            if (name.isEmpty()) return@mapNotNull null
+            val fileNum = obj.intVal("fileNums")
+                ?: obj.intVal("fileNum")
+                ?: obj.intVal("file_nums")
+                ?: obj.intVal("file_num")
+                ?: obj.intVal("count")
+                ?: 0
             val cover = obj.str("cover")
             MtPersonDto(id = id, name = name, fileNum = fileNum, cover = cover, isHide = false)
         }
     }
 
     fun parseAddressList(body: String): List<MtAddressDto> {
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return emptyList()
+        val arr = extractArrayOrField(body, "list", "result") ?: return emptyList()
         return arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
             val id = obj.str("id").ifBlank { return@mapNotNull null }
@@ -423,7 +498,10 @@ object MtPhotosParser {
             val countryCode = obj.str("countryCode").ifBlank {
                 if (groupType == "country") id.substringAfter("country:", "") else ""
             }
-            val count = obj.intVal("count") ?: 0
+            val count = obj.intVal("count")
+                ?: obj.intVal("fileNums")
+                ?: obj.intVal("fileNum")
+                ?: 0
             MtAddressDto(
                 id = id,
                 name = name,
@@ -435,12 +513,46 @@ object MtPhotosParser {
     }
 
     fun parseTimelineMonths(body: String): List<MtTimelineMonthDto> {
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return emptyList()
+        val arr = extractArrayOrField(body, "list", "result") ?: return emptyList()
         return arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            val month = obj.str("month").ifBlank { return@mapNotNull null }
+            val mField = obj.str("m")
+            val rawMonthStr = obj.str("month")
+            val yearNum = obj.intVal("year")
+            val monthNum = obj.intVal("month")
+            val monthKey = when {
+                mField.isNotBlank() -> mField
+                rawMonthStr.contains('-') -> rawMonthStr
+                yearNum != null && monthNum != null && monthNum in 1..12 -> {
+                    "%04d-%02d".format(Locale.US, yearNum, monthNum)
+                }
+                else -> ""
+            }
+            if (monthKey.isBlank()) return@mapNotNull null
             val count = obj.intVal("count") ?: 0
-            MtTimelineMonthDto(month = month, count = count)
+            MtTimelineMonthDto(month = monthKey, count = count)
+        }
+    }
+
+    fun parseTimelineExtra(body: String): Map<String, List<MtFileRefDto>> {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyMap()
+        val extraObj = root["extra"] as? JsonObject ?: return emptyMap()
+        val out = LinkedHashMap<String, List<MtFileRefDto>>(extraObj.size)
+        for ((monthKey, monthVal) in extraObj.entries) {
+            val refs = parseGroupedOrFlatFileRefsElement(monthVal)
+            if (refs.isNotEmpty()) {
+                out[monthKey] = refs
+            }
+        }
+        return out
+    }
+
+    fun parseTimelineCount(body: String): Int? {
+        val el = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return null
+        return when (el) {
+            is JsonPrimitive -> el.intOrNull ?: el.contentOrNull?.trim()?.toIntOrNull()
+            is JsonObject -> el.intVal("count") ?: el.intVal("totalCount")
+            else -> null
         }
     }
 
@@ -448,7 +560,7 @@ object MtPhotosParser {
         val element = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
         val arr = when (element) {
             is JsonArray -> element
-            is JsonObject -> (element["list"] as? JsonArray) ?: JsonArray(emptyList())
+            is JsonObject -> (element["list"] as? JsonArray) ?: (element["result"] as? JsonArray) ?: JsonArray(emptyList())
             else -> JsonArray(emptyList())
         }
         return arr.mapNotNull { el ->
@@ -505,7 +617,7 @@ object MtPhotosParser {
     }
 
     fun parseFileRefObject(obj: JsonObject): MtFileRefDto? {
-        val id = obj.longVal("id") ?: return null
+        val id = obj.longVal("id") ?: obj.longVal("fileId") ?: return null
         val md5 = obj.str("MD5").ifBlank { obj.str("md5") }
         val filePath = obj.str("filePath")
         val rawName = obj.str("fileName").ifBlank {
@@ -517,7 +629,7 @@ object MtPhotosParser {
         val tokenAt = parseTimestampMs(obj.str("tokenAt"))
         val rawW = obj.intVal("width") ?: 0
         val rawH = obj.intVal("height") ?: 0
-        val rawRotate = obj.intVal("m_rotate") ?: 0
+        val rawRotate = obj.intVal("m_rotate") ?: obj.intVal("R") ?: 0
         val normRotate = ((rawRotate % 360) + 360) % 360
         val swapDims = (normRotate == 90 || normRotate == 270) && rawW > 0 && rawH > 0
         val width = if (swapDims) rawH else rawW
@@ -564,7 +676,12 @@ object MtPhotosParser {
         return 0L
     }
 
-    fun detectMediaType(fileName: String, fileType: String?, durationSec: Double? = null): MediaType? {
+    fun detectMediaType(
+        fileName: String,
+        fileType: String?,
+        durationSec: Double? = null,
+        hasMd5: Boolean = false
+    ): MediaType? {
         if ((durationSec ?: 0.0) > 0.0) return MediaType.VIDEO
         val ft = fileType?.trim()?.lowercase(Locale.ROOT).orEmpty()
         if (ft in VIDEO_TYPE_TOKENS || ft.startsWith("video/")) return MediaType.VIDEO
@@ -572,7 +689,50 @@ object MtPhotosParser {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (ext in RAW_EXTENSIONS) return MediaType.PHOTO
         if (ft in PHOTO_TYPE_TOKENS || ft.startsWith("image/")) return MediaType.PHOTO
+        if (hasMd5) return MediaType.PHOTO
         return null
+    }
+
+    fun inferDisplayFileName(
+        id: Long,
+        fileName: String,
+        fileType: String?,
+        mediaType: MediaType
+    ): String {
+        if (fileName.isNotBlank()) return fileName
+        val ft = fileType?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val ext = when {
+            ft.isBlank() || ft in setOf("image", "photo", "video", "live", "livephoto", "livephotos", "motion", "motionphoto") -> {
+                if (mediaType == MediaType.VIDEO) "mp4" else "jpg"
+            }
+            ft.contains('/') -> ft.substringAfter('/').ifBlank { "jpg" }
+            else -> ft
+        }
+        return "$id.$ext"
+    }
+
+    private fun extractArrayOrField(body: String, vararg fieldNames: String): JsonArray? {
+        val el = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return null
+        return when (el) {
+            is JsonArray -> el
+            is JsonObject -> fieldNames.firstNotNullOfOrNull { key -> el[key] as? JsonArray }
+            else -> null
+        }
+    }
+
+    private fun mergeRefs(base: MtFileRefDto, extra: MtFileRefDto): MtFileRefDto {
+        return MtFileRefDto(
+            id = base.id,
+            md5 = extra.md5.ifBlank { base.md5 },
+            fileName = extra.fileName.ifBlank { base.fileName },
+            fileType = extra.fileType.ifBlank { base.fileType },
+            tokenAtMs = if (extra.tokenAtMs > 0L) extra.tokenAtMs else base.tokenAtMs,
+            fileSize = if (extra.fileSize > 0L) extra.fileSize else base.fileSize,
+            width = if (extra.width > 0) extra.width else base.width,
+            height = if (extra.height > 0) extra.height else base.height,
+            durationSec = extra.durationSec ?: base.durationSec,
+            filePath = extra.filePath.ifBlank { base.filePath }
+        )
     }
 
     fun isHeicFormat(fileName: String, fileType: String?): Boolean {
@@ -587,6 +747,13 @@ object MtPhotosParser {
         if (ext in RAW_EXTENSIONS) return true
         val ft = fileType?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return ft in RAW_EXTENSIONS || ft == "raw"
+    }
+
+    fun isGifFormat(fileName: String, fileType: String?): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext == "gif") return true
+        val ft = fileType?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return ft == "gif" || ft == "image/gif"
     }
 
     fun buildThumbnailUrl(
@@ -615,21 +782,217 @@ object MtPhotosParser {
         fileType: String?,
         authCode: String,
         sdkInt: Int,
-        albumId: Long? = null
+        albumId: Long? = null,
+        quality: PhotoQualityMode = PhotoQualityMode.ORIGINAL
     ): List<String> {
-        return when {
-            isRawFormat(fileName, fileType) -> listOf(
-                buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
-                buildJpegUrl(baseUrl, md5.ifBlank { fileId }, authCode, albumId)
-            )
-            isHeicFormat(fileName, fileType) && sdkInt < 28 -> listOf(
-                buildJpegUrl(baseUrl, md5.ifBlank { fileId }, authCode, albumId),
-                buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId)
-            )
-            else -> listOf(
-                buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId)
-            )
+        val safeMd5 = md5.ifBlank { fileId }
+        val isRaw = isRawFormat(fileName, fileType)
+        val isLegacyHeic = isHeicFormat(fileName, fileType) && sdkInt < 28
+        val isGif = isGifFormat(fileName, fileType)
+
+        return when (quality) {
+            PhotoQualityMode.DATA_SAVER_PROXY -> when {
+                isRaw -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId)
+                )
+                isLegacyHeic -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId)
+                )
+                isGif -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId)
+                )
+                else -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId)
+                )
+            }
+            PhotoQualityMode.BALANCED_HD -> when {
+                isRaw -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId)
+                )
+                isLegacyHeic -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId)
+                )
+                isGif -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId)
+                )
+                else -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "proxy", albumId = albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId)
+                )
+            }
+            PhotoQualityMode.ORIGINAL -> when {
+                isRaw -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId),
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId)
+                )
+                isLegacyHeic -> listOf(
+                    buildJpegUrl(baseUrl, safeMd5, authCode, albumId),
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "hd", albumId = albumId)
+                )
+                else -> listOf(
+                    buildDirectFileUrl(baseUrl, fileId, md5, authCode, type = "ori", albumId = albumId)
+                )
+            }
         }
+    }
+
+    fun parseFileDetailMetadata(body: String): RemoteMediaMetadata? {
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val tokenAtMs = parseTimestampMs(obj.str("tokenAt"))
+        val rawW = obj.intVal("width") ?: 0
+        val rawH = obj.intVal("height") ?: 0
+        val rawRotate = obj.intVal("m_rotate") ?: obj.intVal("R") ?: 0
+        val normRotate = ((rawRotate % 360) + 360) % 360
+        val swapDims = (normRotate == 90 || normRotate == 270) && rawW > 0 && rawH > 0
+        val width = if (swapDims) rawH else rawW
+        val height = if (swapDims) rawW else rawH
+
+        val gpsObj = obj["gpsInfo"] as? JsonObject ?: obj
+        val province = gpsObj.str("province")
+        val city = gpsObj.str("city")
+        val district = gpsObj.str("district")
+        val township = gpsObj.str("township")
+        val country = gpsObj.str("country")
+        val parts = listOf(country, province, city, district, township)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val locationText = parts.takeLast(3).joinToString(" · ").ifBlank { null }
+
+        return RemoteMediaMetadata(
+            takenAtMs = tokenAtMs,
+            locationText = locationText,
+            width = width,
+            height = height
+        )
+    }
+
+    fun partitionSelectedTargets(folders: List<SelectedFolderEntity>): MtSelectedDimensions {
+        val peopleIds = LinkedHashSet<Long>()
+        val locations = LinkedHashMap<String, MtLocationTarget>()
+        val albumIds = LinkedHashSet<Long>()
+        val folderTargets = LinkedHashMap<Long, Boolean>()
+        val months = LinkedHashSet<String>()
+        var hasWholeRoot = false
+
+        for (folder in folders) {
+            val raw = folder.folderId.ifBlank { folder.folderPath }.trim().trim('/')
+            when {
+                raw.startsWith(PREFIX_PERSON) -> {
+                    raw.removePrefix(PREFIX_PERSON).toLongOrNull()?.let { peopleIds += it }
+                }
+                raw.startsWith(PREFIX_LOC_CITY) -> {
+                    val city = raw.removePrefix(PREFIX_LOC_CITY).trim()
+                    if (city.isNotEmpty()) {
+                        locations[raw] = MtLocationTarget(
+                            rawPath = raw,
+                            isCountry = false,
+                            countryCode = "",
+                            cityOrLabel = city
+                        )
+                    }
+                }
+                raw.startsWith(PREFIX_LOC_COUNTRY) -> {
+                    val rest = raw.removePrefix(PREFIX_LOC_COUNTRY)
+                    val code = rest.substringBefore(':').trim()
+                    val label = rest.substringAfter(':', code).trim()
+                    if (code.isNotEmpty()) {
+                        locations[raw] = MtLocationTarget(
+                            rawPath = raw,
+                            isCountry = true,
+                            countryCode = code,
+                            cityOrLabel = label
+                        )
+                    }
+                }
+                raw.startsWith(PREFIX_ALBUM) -> {
+                    raw.removePrefix(PREFIX_ALBUM).toLongOrNull()?.let { albumIds += it }
+                }
+                raw.startsWith(PREFIX_FOLDER) -> {
+                    raw.removePrefix(PREFIX_FOLDER).toLongOrNull()?.let { fid ->
+                        val prev = folderTargets[fid] ?: false
+                        folderTargets[fid] = prev || folder.includeSubfolders
+                    }
+                }
+                raw.startsWith(PREFIX_MONTH) -> {
+                    val m = raw.removePrefix(PREFIX_MONTH).trim()
+                    if (m.isNotEmpty()) months += m
+                }
+                raw == ROOT_TIMELINE || raw == ROOT_ALBUMS || raw == ROOT_FOLDERS || raw.isEmpty() -> {
+                    hasWholeRoot = true
+                }
+            }
+        }
+
+        return MtSelectedDimensions(
+            peopleIds = peopleIds.toList(),
+            locations = locations.values.toList(),
+            albumIds = albumIds.toList(),
+            folderTargets = folderTargets.entries.map { it.key to it.value },
+            months = months.toList(),
+            hasWholeRoot = hasWholeRoot
+        )
+    }
+
+    fun buildSearchV2Payload(criteria: MtPhotosSearchCriteria): String {
+        return buildJsonObject {
+            criteria.startDateMs?.let { put("tokenAtStart", it) }
+            criteria.endDateMs?.let { put("tokenAtEnd", it) }
+            if (criteria.peopleIds.isNotEmpty()) {
+                putJsonArray("people") { criteria.peopleIds.forEach { add(JsonPrimitive(it)) } }
+                put("peopleUseOr", !criteria.peopleMatchAll)
+            }
+            if (criteria.albumIds.isNotEmpty()) {
+                putJsonArray("albumIds") { criteria.albumIds.forEach { add(JsonPrimitive(it)) } }
+                put("albumUseOr", true)
+            }
+            criteria.placeL0?.takeIf { it.isNotBlank() }?.let { put("placeL0", it) }
+            criteria.placeL1?.takeIf { it.isNotBlank() }?.let { put("placeL1", it) }
+            criteria.placeL2?.takeIf { it.isNotBlank() }?.let { put("placeL2", it) }
+            if (criteria.photosOnly) {
+                put("fileType", "image")
+            }
+        }.toString()
+    }
+
+    fun intersectRefSets(sets: List<List<MtFileRefDto>>): List<MtFileRefDto> {
+        if (sets.isEmpty()) return emptyList()
+        val firstMap = LinkedHashMap<Long, MtFileRefDto>()
+        for (ref in sets[0]) {
+            val prev = firstMap[ref.id]
+            firstMap[ref.id] = if (prev == null) ref else mergeRefs(prev, ref)
+        }
+        if (sets.size == 1) return firstMap.values.toList()
+
+        var commonIds: MutableSet<Long> = firstMap.keys.toMutableSet()
+        val allMerged = LinkedHashMap<Long, MtFileRefDto>(firstMap)
+
+        for (i in 1 until sets.size) {
+            val nextSet = sets[i]
+            val nextIds = HashSet<Long>(nextSet.size)
+            for (ref in nextSet) {
+                nextIds += ref.id
+                val existing = allMerged[ref.id]
+                allMerged[ref.id] = if (existing == null) ref else mergeRefs(existing, ref)
+            }
+            commonIds.retainAll(nextIds)
+            if (commonIds.isEmpty()) return emptyList()
+        }
+
+        return commonIds.mapNotNull { allMerged[it] }
     }
 
     fun buildDirectFileUrl(

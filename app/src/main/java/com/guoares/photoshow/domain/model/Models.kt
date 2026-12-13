@@ -145,13 +145,64 @@ data class RemoteEntry(
     val extraId: String? = null
 )
 
+enum class PhotoQualityMode(val label: String, val description: String) {
+    DATA_SAVER_PROXY(
+        label = "省流预览图（省流 90%+）",
+        description = "优先使用 MT Photos 预览图 (proxy) 或云盘缩略图，单张约 150~400KB，适合公网或流量敏感环境"
+    ),
+    BALANCED_HD(
+        label = "高清预览图（推荐，省流约 80%）",
+        description = "优先使用 MT Photos 高清预览图 (hd) / Immich 与群晖高清预览，清晰度匹配平板，未生成时自动回退"
+    ),
+    ORIGINAL(
+        label = "无损原图（最高画质）",
+        description = "直接读取原始照片（RAW 与 Android 8 以下 HEIC 仍自动兼容回退）"
+    )
+}
+
+enum class VideoPlaybackMode(val label: String, val description: String) {
+    TRANSCODE_FIRST(
+        label = "优先转码低码率（推荐）",
+        description = "MT Photos 优先只读播放服务端已生成的转码版本，无转码副本时自动回退原画"
+    ),
+    ORIGINAL(
+        label = "原画直连播放",
+        description = "直接串流原始视频文件，适合千兆局域网"
+    ),
+    POSTER_ONLY(
+        label = "仅显示视频封面（零视频流量）",
+        description = "轮播到视频时按普通照片展示高清封面图，不消耗视频流量"
+    ),
+    SKIP_VIDEOS(
+        label = "跳过视频（仅播照片）",
+        description = "轮播与联合筛选中自动跳过所有视频"
+    )
+}
+
+enum class FilterCombineMode(val label: String, val description: String) {
+    INTERSECT_DIMENSIONS(
+        label = "跨维度联合交集（推荐）",
+        description = "拍摄日期 ∧ 人物 ∧ 地点 ∧ 相册/文件夹 同时满足才加入轮播；未勾选的维度不限制"
+    ),
+    UNION_ALL(
+        label = "多目录合并并集",
+        description = "勾选的所有相册/人物/地点/文件夹各自合并加入，并统一按拍摄日期范围过滤"
+    )
+}
+
 data class SlideshowSettings(
     val intervalSeconds: Int = 12,
     val order: SlideshowOrder = SlideshowOrder.SHUFFLE,
     val kenBurnsEnabled: Boolean = true,
     val portraitMode: PortraitDisplayMode = PortraitDisplayMode.BLUR_AMBIENT,
+    val photoQualityMode: PhotoQualityMode = PhotoQualityMode.BALANCED_HD,
+    val videoPlaybackMode: VideoPlaybackMode = VideoPlaybackMode.TRANSCODE_FIRST,
     val videoMuted: Boolean = false,
     val maxVideoSeconds: Int = 180,
+    val filterStartDate: String = "",
+    val filterEndDate: String = "",
+    val filterCombineMode: FilterCombineMode = FilterCombineMode.INTERSECT_DIMENSIONS,
+    val filterPeopleMatchAll: Boolean = false,
     val keepScreenOn: Boolean = true,
     val clockPosition: ClockPosition = ClockPosition.TOP_RIGHT,
     val use24HourClock: Boolean = true,

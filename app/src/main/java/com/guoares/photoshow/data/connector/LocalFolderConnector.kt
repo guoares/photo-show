@@ -10,7 +10,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.io.RandomAccessFile
 import kotlin.math.min
 
 class LocalFolderConnector(
@@ -144,7 +143,7 @@ class LocalFolderConnector(
     ): StreamHandle {
         val file = File(item.remotePath)
         if (!file.exists()) throw IOException("本地文件不存在: ${item.remotePath}")
-        val raf = RandomAccessFile(file, "r")
+        val raf = ReadOnlyDataSourceGuard.openLocalFileReadOnly(file)
         val total = raf.length()
         val start = offset.coerceIn(0L, total)
         raf.seek(start)

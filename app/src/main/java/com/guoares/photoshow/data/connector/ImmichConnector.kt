@@ -199,6 +199,22 @@ class ImmichConnector(
         }.getOrNull()
     }
 
+    override suspend fun openDisplayImageStream(
+        item: MediaItemEntity,
+        quality: com.guoares.photoshow.domain.model.PhotoQualityMode
+    ): StreamHandle {
+        val url = if (quality == com.guoares.photoshow.domain.model.PhotoQualityMode.ORIGINAL || item.mediaType == MediaType.VIDEO) {
+            "$baseUrl/api/assets/${item.remoteId}/original"
+        } else {
+            "$baseUrl/api/assets/${item.remoteId}/thumbnail?size=preview"
+        }
+        return HttpClientFactory.openHttpStream(
+            client = client,
+            url = url,
+            headers = authHeaders()
+        )
+    }
+
     override suspend fun openMediaStream(
         item: MediaItemEntity,
         offset: Long,

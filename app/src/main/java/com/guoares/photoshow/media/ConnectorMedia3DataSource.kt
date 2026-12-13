@@ -10,13 +10,16 @@ import androidx.media3.datasource.DataSpec
 import com.guoares.photoshow.data.connector.ConnectorRegistry
 import com.guoares.photoshow.data.connector.StreamHandle
 import com.guoares.photoshow.data.local.MediaItemDao
+import com.guoares.photoshow.data.local.SettingsRepository
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 
 @OptIn(UnstableApi::class)
 class ConnectorMedia3DataSource(
     private val mediaItemDao: MediaItemDao,
-    private val connectorRegistry: ConnectorRegistry
+    private val connectorRegistry: ConnectorRegistry,
+    private val settingsRepository: SettingsRepository
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     private var currentUri: Uri? = null
@@ -37,22 +40,28 @@ class ConnectorMedia3DataSource(
                 ?: throw IOException("Media item not found: $itemId")
             val connector = connectorRegistry.getConnector(item.sourceId)
                 ?: throw IOException("Connector not found: ${item.sourceId}")
-            val handle = connector.openMediaStream(
+            val videoMode = runCatching { settingsRepository.getCurrent().videoPlaybackMode }
+                .getOrDefault(VideoPlaybackMode.TRANSCODE_FIRST)
+            val handle = connector.openVideoPlaybackStream(
                 item = item,
                 offset = dataSpec.position,
-                length = if (dataSpec.length == C.LENGTH_UNSET.toLong()) -1L else dataSpec.length
+                length = if (dataSpec.length == C.LENGTH_UNSET.toLong()) -1L else dataSpec.length,
+                videoMode = videoMode
             )
-            item to handle
+            Triple(item, handle, videoMode)
         }
 
         val item = result.first
         val handle = result.second
+        val videoMode = result.third
         streamHandle = handle
 
         bytesRemaining = when {
             dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
             handle.contentLength >= 0L -> handle.contentLength
-            item.sizeBytes > dataSpec.position -> item.sizeBytes - dataSpec.position
+            videoMode == VideoPlaybackMode.ORIGINAL && item.sizeBytes > dataSpec.position -> {
+                item.sizeBytes - dataSpec.position
+            }
             else -> C.LENGTH_UNSET.toLong()
         }
 
@@ -97,10 +106,11 @@ class ConnectorMedia3DataSource(
 
     class Factory(
         private val mediaItemDao: MediaItemDao,
-        private val connectorRegistry: ConnectorRegistry
+        private val connectorRegistry: ConnectorRegistry,
+        private val settingsRepository: SettingsRepository
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            ConnectorMedia3DataSource(mediaItemDao, connectorRegistry)
+            ConnectorMedia3DataSource(mediaItemDao, connectorRegistry, settingsRepository)
     }
 
     companion object {

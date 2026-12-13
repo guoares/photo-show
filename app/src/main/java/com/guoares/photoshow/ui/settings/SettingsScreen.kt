@@ -1,5 +1,6 @@
 package com.guoares.photoshow.ui.settings
 
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,8 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.NightlightRound
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -58,11 +62,16 @@ import androidx.compose.ui.unit.sp
 import com.guoares.photoshow.PhotoShowApp
 import com.guoares.photoshow.domain.model.CitySearchResult
 import com.guoares.photoshow.domain.model.ClockPosition
+import com.guoares.photoshow.domain.model.FilterCombineMode
 import com.guoares.photoshow.domain.model.NightSleepMode
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import com.guoares.photoshow.domain.model.PortraitDisplayMode
 import com.guoares.photoshow.domain.model.SlideshowOrder
 import com.guoares.photoshow.domain.model.SlideshowSettings
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
+import com.guoares.photoshow.util.MediaDateFilterUtil
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -74,15 +83,31 @@ fun SettingsScreen(
     val container = (context.applicationContext as PhotoShowApp).container
     val settingsRepo = container.settingsRepository
     val weatherRepo = container.weatherRepository
+    val syncRepo = container.syncRepository
     val scope = rememberCoroutineScope()
 
     val settings by settingsRepo.settingsFlow.collectAsState(initial = SlideshowSettings())
     var showCityPicker by remember { mutableStateOf(false) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var syncStatusText by remember { mutableStateOf<String?>(null) }
 
     fun update(block: (SlideshowSettings) -> SlideshowSettings) {
         scope.launch {
             settingsRepo.update(block)
         }
+    }
+
+    fun openDatePicker(initialIso: String, onPicked: (String) -> Unit) {
+        val initDate = runCatching { LocalDate.parse(initialIso.trim()) }.getOrElse { LocalDate.now() }
+        DatePickerDialog(
+            context,
+            { _, year, monthZero, day ->
+                onPicked(String.format(Locale.US, "%04d-%02d-%02d", year, monthZero + 1, day))
+            },
+            initDate.year,
+            initDate.monthValue - 1,
+            initDate.dayOfMonth
+        ).show()
     }
 
     Scaffold(
@@ -105,6 +130,200 @@ fun SettingsScreen(
                 .padding(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Section 0: Quality & Data Saver
+            SettingsSectionCard("画质与流量省流策略") {
+                Text("照片显示画质档位", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PhotoQualityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.photoQualityMode == mode,
+                            onClick = { update { it.copy(photoQualityMode = mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = settings.photoQualityMode.description,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(14.dp))
+                Text("视频播放流量策略", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VideoPlaybackMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.videoPlaybackMode == mode,
+                            onClick = { update { it.copy(videoPlaybackMode = mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = settings.videoPlaybackMode.description,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Section 0.5: Shooting Date & Multi-Dimension Filters
+            SettingsSectionCard("轮播筛选规则（拍摄日期与多维联动）") {
+                val today = remember { LocalDate.now() }
+                val dateSummary = MediaDateFilterUtil.formatRangeSummary(
+                    settings.filterStartDate,
+                    settings.filterEndDate
+                )
+                Text(
+                    text = "当前拍摄日期范围：$dateSummary",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("拍摄起始日期（快捷设置）", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                val quickPresets = remember(today) {
+                    listOf(
+                        "" to "不限",
+                        today.minusDays(30).toString() to "近30天",
+                        today.minusMonths(3).toString() to "近3个月",
+                        today.minusYears(1).toString() to "近1年",
+                        LocalDate.of(today.year, 1, 1).toString() to "今年起"
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    quickPresets.forEach { (iso, label) ->
+                        FilterChip(
+                            selected = settings.filterStartDate == iso,
+                            onClick = {
+                                update {
+                                    it.copy(
+                                        filterStartDate = iso,
+                                        filterEndDate = if (iso.isEmpty()) "" else it.filterEndDate
+                                    )
+                                }
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            openDatePicker(settings.filterStartDate) { picked ->
+                                update { it.copy(filterStartDate = picked) }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.DateRange, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (settings.filterStartDate.isBlank()) "指定起始日期..."
+                            else "起始：${settings.filterStartDate}"
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            openDatePicker(settings.filterEndDate.ifBlank { settings.filterStartDate }) { picked ->
+                                update { it.copy(filterEndDate = picked) }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.DateRange, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (settings.filterEndDate.isBlank()) "结束日期：至今"
+                            else "结束：${settings.filterEndDate}"
+                        )
+                    }
+                    if (settings.filterStartDate.isNotBlank() || settings.filterEndDate.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                update { it.copy(filterStartDate = "", filterEndDate = "") }
+                            }
+                        ) {
+                            Text("清空日期")
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text("多维度条件组合方式（与人物 / 地点 / 相册 / 目录联动）", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterCombineMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.filterCombineMode == mode,
+                            onClick = { update { it.copy(filterCombineMode = mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = settings.filterCombineMode.description,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(8.dp))
+                SwitchSettingRow(
+                    title = "多个人物需同时同框出现 (AND)",
+                    subtitle = "关闭时包含任一所选人物即命中 (OR)；开启时仅筛选同时包含所有已选人物的照片/视频",
+                    checked = settings.filterPeopleMatchAll,
+                    onCheckedChange = { v -> update { it.copy(filterPeopleMatchAll = v) } }
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        enabled = !isSyncing,
+                        onClick = {
+                            scope.launch {
+                                isSyncing = true
+                                syncStatusText = "正在按最新筛选条件同步当前数据源..."
+                                val resMap = syncRepo.syncAllEnabled()
+                                syncStatusText = if (resMap.isEmpty()) {
+                                    "当前未选中活跃播放数据源，请先在数据源管理中设置"
+                                } else {
+                                    val firstRes = resMap.values.first()
+                                    firstRes.fold(
+                                        onSuccess = { cnt -> "同步完成：当前共有 $cnt 项符合条件加入轮播" },
+                                        onFailure = { err -> "同步失败：${err.message}" }
+                                    )
+                                }
+                                isSyncing = false
+                            }
+                        }
+                    ) {
+                        if (isSyncing) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isSyncing) "同步中..." else "应用并重新同步当前数据源")
+                    }
+                    if (!syncStatusText.isNullOrBlank()) {
+                        Text(
+                            text = syncStatusText.orEmpty(),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
             // Section 1: Slideshow & Visuals
             SettingsSectionCard("轮播与视觉效果") {
                 Text("照片切换停留时间", fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -200,7 +419,7 @@ fun SettingsScreen(
                 )
                 SwitchSettingRow(
                     title = "显示照片 EXIF 拍摄时间与地点",
-                    subtitle = "仅流式读取照片前 256KB 元数据并本地缓存地点",
+                    subtitle = "MT Photos 仅拉取约 1KB 轻量元数据；其他源仅读取前 256KB 文件头",
                     checked = settings.showExifInfo,
                     onCheckedChange = { v -> update { it.copy(showExifInfo = v) } }
                 )

@@ -95,6 +95,15 @@ interface DataSourceDao {
     @Query("SELECT * FROM data_sources ORDER BY name ASC")
     suspend fun getAll(): List<DataSourceEntity>
 
+    @Query("SELECT * FROM data_sources WHERE enabled = 1 ORDER BY name ASC LIMIT 1")
+    fun observeActiveSource(): Flow<DataSourceEntity?>
+
+    @Query("SELECT * FROM data_sources WHERE enabled = 1 ORDER BY name ASC LIMIT 1")
+    suspend fun getActiveSource(): DataSourceEntity?
+
+    @Query("UPDATE data_sources SET enabled = CASE WHEN id = :sourceId THEN 1 ELSE 0 END")
+    suspend fun setActiveOnly(sourceId: String)
+
     @Query("SELECT * FROM data_sources WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): DataSourceEntity?
 
@@ -150,6 +159,9 @@ interface MediaItemDao {
         """
     )
     fun observeAllActive(): Flow<List<MediaItemEntity>>
+
+    @Query("SELECT * FROM media_items WHERE sourceId = :sourceId AND isExcluded = 0")
+    fun observeActiveBySource(sourceId: String): Flow<List<MediaItemEntity>>
 
     @Query("SELECT * FROM media_items WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): MediaItemEntity?

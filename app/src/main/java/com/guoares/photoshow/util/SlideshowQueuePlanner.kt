@@ -5,6 +5,7 @@ import com.guoares.photoshow.domain.model.MediaType
 import com.guoares.photoshow.domain.model.PortraitDisplayMode
 import com.guoares.photoshow.domain.model.SlideFrame
 import com.guoares.photoshow.domain.model.SlideshowOrder
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
 import kotlin.random.Random
 
 object SlideshowQueuePlanner {
@@ -13,9 +14,19 @@ object SlideshowQueuePlanner {
         items: List<MediaItemEntity>,
         order: SlideshowOrder,
         portraitMode: PortraitDisplayMode,
-        randomSeed: Long = System.currentTimeMillis()
+        randomSeed: Long = System.currentTimeMillis(),
+        filterStartDate: String = "",
+        filterEndDate: String = "",
+        videoPlaybackMode: VideoPlaybackMode = VideoPlaybackMode.TRANSCODE_FIRST
     ): List<SlideFrame> {
-        val visible = items.filter { !it.isExcluded }
+        val (startMs, endMs) = MediaDateFilterUtil.normalizeRangeMs(filterStartDate, filterEndDate)
+        val visible = items.filter { item ->
+            if (item.isExcluded) return@filter false
+            if (videoPlaybackMode == VideoPlaybackMode.SKIP_VIDEOS && item.mediaType == MediaType.VIDEO) {
+                return@filter false
+            }
+            MediaDateFilterUtil.matchesDateRange(effectiveTime(item), startMs, endMs)
+        }
         if (visible.isEmpty()) return emptyList()
 
         val ordered = when (order) {

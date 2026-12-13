@@ -1,10 +1,13 @@
 package com.guoares.photoshow.data.repository
 
 import com.guoares.photoshow.data.connector.ConnectorRegistry
+import com.guoares.photoshow.data.connector.MediaScanFilter
 import com.guoares.photoshow.data.local.DataSourceDao
 import com.guoares.photoshow.data.local.MediaItemDao
-import com.guoares.photoshow.data.local.MediaItemEntity
 import com.guoares.photoshow.data.local.SelectedFolderDao
+import com.guoares.photoshow.data.local.SettingsRepository
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
+import com.guoares.photoshow.util.MediaDateFilterUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -12,7 +15,8 @@ class MediaSyncRepository(
     private val dataSourceDao: DataSourceDao,
     private val selectedFolderDao: SelectedFolderDao,
     private val mediaItemDao: MediaItemDao,
-    private val connectorRegistry: ConnectorRegistry
+    private val connectorRegistry: ConnectorRegistry,
+    private val settingsRepository: SettingsRepository
 ) {
     suspend fun syncSource(
         sourceId: String,
@@ -22,8 +26,20 @@ class MediaSyncRepository(
             ?: return@withContext Result.failure(IllegalStateException("数据源不存在"))
         val connector = connectorRegistry.getOrCreate(source)
         val folders = selectedFolderDao.getBySource(sourceId)
+        val settings = settingsRepository.getCurrent()
+        val (startMs, endMs) = MediaDateFilterUtil.normalizeRangeMs(
+            settings.filterStartDate,
+            settings.filterEndDate
+        )
+        val filter = MediaScanFilter(
+            startDateMs = startMs,
+            endDateMs = endMs,
+            combineMode = settings.filterCombineMode,
+            peopleMatchAll = settings.filterPeopleMatchAll,
+            photosOnly = settings.videoPlaybackMode == VideoPlaybackMode.SKIP_VIDEOS
+        )
 
-        val scanResult = connector.scanMedia(folders, onProgress)
+        val scanResult = connector.scanMedia(folders, filter, onProgress)
         scanResult.map { scanned ->
             val existingById = mediaItemDao.getBySource(sourceId).associateBy { it.id }
             val merged = scanned.map { item ->
@@ -54,11 +70,7 @@ class MediaSyncRepository(
     }
 
     suspend fun syncAllEnabled(): Map<String, Result<Int>> = withContext(Dispatchers.IO) {
-        val sources = dataSourceDao.getAll().filter { it.enabled }
-        val results = LinkedHashMap<String, Result<Int>>()
-        for (src in sources) {
-            results[src.id] = syncSource(src.id)
-        }
-        results
+        val activeSource = dataSourceDao.getActiveSource() ?: return@withContext emptyMap()
+        mapOf(activeSource.id to syncSource(activeSource.id))
     }
 }

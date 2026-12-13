@@ -10,16 +10,21 @@ import com.guoares.photoshow.domain.model.PortraitDisplayMode
 import com.guoares.photoshow.domain.model.SlideFrame
 import com.guoares.photoshow.domain.model.SlideshowOrder
 import com.guoares.photoshow.domain.model.SlideshowSettings
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
 import com.guoares.photoshow.domain.model.WeatherInfo
 import com.guoares.photoshow.util.LunarCalendarUtil
 import com.guoares.photoshow.util.SlideshowQueuePlanner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -28,6 +33,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 data class SlideshowUiState(
@@ -43,7 +49,9 @@ data class SlideshowUiState(
     val burnInOffsetX: Int = 0,
     val burnInOffsetY: Int = 0,
     val toastMessage: String? = null,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val activeSourceName: String? = null,
+    val totalItemsBeforeFilter: Int = 0
 ) {
     val currentFrame: SlideFrame?
         get() = frames.getOrNull(currentIndex)
@@ -55,8 +63,10 @@ data class SlideshowUiState(
         get() = !isPausedByUser && !isSleepTime && frames.isNotEmpty()
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class SlideshowViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as PhotoShowApp).container
+    private val dataSourceDao = container.database.dataSourceDao()
     private val mediaItemDao = container.database.mediaItemDao()
     private val settingsRepo = container.settingsRepository
     private val exifExtractor = container.exifAndGeoExtractor
@@ -68,10 +78,15 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
 
     private var shuffleSeed: Long = System.currentTimeMillis()
     private var lastSignature: String = ""
+    private var lastSourceId: String? = null
     private var lastOrder: SlideshowOrder? = null
     private var lastPortraitMode: PortraitDisplayMode? = null
+    private var lastStartDate: String = ""
+    private var lastEndDate: String = ""
+    private var lastVideoMode: VideoPlaybackMode? = null
     private var itemsById: Map<String, MediaItemEntity> = emptyMap()
     private var frameKeys: List<List<String>> = emptyList()
+    private val dimensionSavedIds = ConcurrentHashMap.newKeySet<String>()
 
     private var photoAdvanceJob: Job? = null
     private var lastAutoSyncAt: Long = 0L
@@ -85,30 +100,52 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun observeData() {
         viewModelScope.launch {
+            val activeSourceItemsFlow = dataSourceDao.observeActiveSource().flatMapLatest { source ->
+                if (source == null) {
+                    flowOf(null to emptyList())
+                } else {
+                    mediaItemDao.observeActiveBySource(source.id).map { items -> source to items }
+                }
+            }
+
             combine(
-                mediaItemDao.observeAllActive(),
+                activeSourceItemsFlow,
                 settingsRepo.settingsFlow
-            ) { items, settings ->
-                items to settings
-            }.collect { (items, settings) ->
+            ) { (activeSource, items), settings ->
+                Triple(activeSource, items, settings)
+            }.collect { (activeSource, items, settings) ->
                 itemsById = items.associateBy { it.id }
                 val idSignature = items.joinToString(",") { it.id }
                 val shouldRebuild = idSignature != lastSignature ||
+                    activeSource?.id != lastSourceId ||
                     settings.order != lastOrder ||
-                    settings.portraitMode != lastPortraitMode
+                    settings.portraitMode != lastPortraitMode ||
+                    settings.filterStartDate != lastStartDate ||
+                    settings.filterEndDate != lastEndDate ||
+                    settings.videoPlaybackMode != lastVideoMode
 
                 val newFrames: List<SlideFrame>
                 val nextIndex: Int
                 if (shouldRebuild) {
                     val previousKey = _uiState.value.currentFrame?.stableKey
+                    if (activeSource?.id != lastSourceId) {
+                        dimensionSavedIds.clear()
+                    }
                     lastSignature = idSignature
+                    lastSourceId = activeSource?.id
                     lastOrder = settings.order
                     lastPortraitMode = settings.portraitMode
+                    lastStartDate = settings.filterStartDate
+                    lastEndDate = settings.filterEndDate
+                    lastVideoMode = settings.videoPlaybackMode
                     newFrames = SlideshowQueuePlanner.buildQueue(
                         items = items,
                         order = settings.order,
                         portraitMode = settings.portraitMode,
-                        randomSeed = shuffleSeed
+                        randomSeed = shuffleSeed,
+                        filterStartDate = settings.filterStartDate,
+                        filterEndDate = settings.filterEndDate,
+                        videoPlaybackMode = settings.videoPlaybackMode
                     )
                     frameKeys = newFrames.map { frame ->
                         when (frame) {
@@ -143,7 +180,9 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
                         frames = newFrames,
                         currentIndex = nextIndex,
                         settings = settings,
-                        isSleepTime = isSleep
+                        isSleepTime = isSleep,
+                        activeSourceName = activeSource?.name,
+                        totalItemsBeforeFilter = items.size
                     )
                 }
                 if (shouldRebuild) {
@@ -314,7 +353,15 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
         lastOrder = null
         val items = itemsById.values.toList()
         val settings = _uiState.value.settings
-        val rebuilt = SlideshowQueuePlanner.buildQueue(items, settings.order, settings.portraitMode, shuffleSeed)
+        val rebuilt = SlideshowQueuePlanner.buildQueue(
+            items = items,
+            order = settings.order,
+            portraitMode = settings.portraitMode,
+            randomSeed = shuffleSeed,
+            filterStartDate = settings.filterStartDate,
+            filterEndDate = settings.filterEndDate,
+            videoPlaybackMode = settings.videoPlaybackMode
+        )
         frameKeys = rebuilt.map { frame ->
             when (frame) {
                 is SlideFrame.Single -> listOf(frame.item.id)
@@ -324,6 +371,14 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(frames = rebuilt, currentIndex = 0) }
         schedulePhotoAdvanceIfNeeded()
         showToast("已重新洗牌")
+    }
+
+    fun clearDateFilter() {
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(filterStartDate = "", filterEndDate = "") }
+            container.syncRepository.syncAllEnabled()
+            showToast("已清除拍摄日期限制")
+        }
     }
 
     fun syncAllNow() {
@@ -341,6 +396,7 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
         if (width <= 0 || height <= 0) return
         if (item.width > 0 && item.height > 0) return
         if (abs(item.width - width) < 4 && abs(item.height - height) < 4) return
+        if (!dimensionSavedIds.add(item.id)) return
         viewModelScope.launch(Dispatchers.IO) {
             mediaItemDao.updateDimensions(item.id, width, height)
         }
@@ -360,7 +416,6 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun wakeTemporarilyFromNightOverlay() {
-        // User tapped screen during night overlay -> show brief toast / allow viewing settings
         _uiState.update { it.copy(isSleepTime = false) }
         schedulePhotoAdvanceIfNeeded()
     }
@@ -375,8 +430,10 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
         if (!state.isPlayingActive) return
         val frame = state.currentFrame ?: return
 
-        val isVideo = frame is SlideFrame.Single && frame.item.mediaType == MediaType.VIDEO
-        val delayMs = if (isVideo) {
+        val isPlayingVideoStream = frame is SlideFrame.Single &&
+            frame.item.mediaType == MediaType.VIDEO &&
+            state.settings.videoPlaybackMode != VideoPlaybackMode.POSTER_ONLY
+        val delayMs = if (isPlayingVideoStream) {
             val maxSec = state.settings.maxVideoSeconds
             if (maxSec <= 0) return
             maxSec * 1000L
@@ -393,16 +450,24 @@ class SlideshowViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun enrichCurrentFrameExif() {
-        val frame = _uiState.value.currentFrame ?: return
-        val itemsToEnrich = when (frame) {
+        val state = _uiState.value
+        val currentItems = when (val frame = state.currentFrame) {
             is SlideFrame.Single -> listOf(frame.item)
             is SlideFrame.DualPortrait -> listOf(frame.left, frame.right)
+            null -> emptyList()
         }
+        val nextItems = when (val next = state.nextFrame) {
+            is SlideFrame.Single -> listOf(next.item)
+            is SlideFrame.DualPortrait -> listOf(next.left, next.right)
+            null -> emptyList()
+        }
+        val itemsToEnrich = (currentItems + nextItems)
+            .distinctBy { it.id }
+            .filter { !it.exifLoaded && it.mediaType == MediaType.PHOTO }
+        if (itemsToEnrich.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             for (item in itemsToEnrich) {
-                if (!item.exifLoaded && item.mediaType == MediaType.PHOTO) {
-                    exifExtractor.enrichIfNeeded(item)
-                }
+                exifExtractor.enrichIfNeeded(item)
             }
         }
     }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
@@ -54,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +99,12 @@ fun SourcesScreen(
     val scope = rememberCoroutineScope()
 
     val sources by dataSourceDao.observeAll().collectAsState(initial = emptyList())
+    val activeSourceId = remember(sources) { sources.firstOrNull { it.enabled }?.id }
+    LaunchedEffect(sources) {
+        if (sources.count { it.enabled } > 1 && activeSourceId != null) {
+            dataSourceDao.setActiveOnly(activeSourceId)
+        }
+    }
     var editingSource by remember { mutableStateOf<DataSourceEntity?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var syncingId by remember { mutableStateOf<String?>(null) }
@@ -145,6 +153,29 @@ fun SourcesScreen(
                 .padding(padding)
                 .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
+            Surface(
+                color = Color(0xFF172820),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = Color(0xFF6DD58C),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "全局强制只读保护已启用：本应用在网络与文件层严禁对 NAS、云盘或本地源执行任何修改、移动或删除操作",
+                        fontSize = 12.sp,
+                        color = Color(0xFFA8E6BF)
+                    )
+                }
+            }
             if (!statusBanner.isNullOrBlank()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -195,10 +226,12 @@ fun SourcesScreen(
                     items(sources, key = { it.id }) { source ->
                         SourceCard(
                             source = source,
+                            isActive = source.id == activeSourceId,
                             isSyncing = syncingId == source.id,
-                            onToggleEnabled = { enabled ->
+                            onSelectActive = {
                                 scope.launch {
-                                    dataSourceDao.upsert(source.copy(enabled = enabled))
+                                    dataSourceDao.setActiveOnly(source.id)
+                                    statusBanner = "已将「${source.name}」设为当前轮播数据源"
                                 }
                             },
                             onBrowse = {
@@ -219,9 +252,10 @@ fun SourcesScreen(
                                 }
                                 scope.launch {
                                     syncingId = source.id
+                                    dataSourceDao.setActiveOnly(source.id)
                                     syncRepo.syncSource(source.id)
                                         .onSuccess { count ->
-                                            statusBanner = "「${source.name}」同步成功，共索引 $count 个照片/视频"
+                                            statusBanner = "「${source.name}」已设为当前播放源并同步成功，共索引 $count 个照片/视频"
                                         }
                                         .onFailure { err ->
                                             statusBanner = "「${source.name}」同步失败: ${err.message}"
@@ -235,11 +269,18 @@ fun SourcesScreen(
                             },
                             onDelete = {
                                 scope.launch {
+                                    val wasActive = source.id == activeSourceId
                                     container.database.mediaItemDao().deleteBySource(source.id)
                                     container.database.selectedFolderDao().deleteBySource(source.id)
                                     dataSourceDao.deleteById(source.id)
                                     credentialStore.delete(source.id)
                                     container.connectorRegistry.invalidate(source.id)
+                                    if (wasActive) {
+                                        val remaining = dataSourceDao.getAll().firstOrNull()
+                                        if (remaining != null) {
+                                            dataSourceDao.setActiveOnly(remaining.id)
+                                        }
+                                    }
                                 }
                             }
                         )
@@ -267,9 +308,17 @@ fun SourcesScreen(
                     }
                     credentialStore.save(entity.id, creds)
                     dataSourceDao.upsert(entity)
+                    val setActive = editingSource == null || entity.enabled || sources.none { it.enabled }
+                    if (setActive) {
+                        dataSourceDao.setActiveOnly(entity.id)
+                    }
                     container.connectorRegistry.invalidate(entity.id)
                     showEditor = false
-                    statusBanner = "已保存「${entity.name}」，可点击「浏览挑选目录」或「同步」"
+                    statusBanner = if (setActive) {
+                        "已保存「${entity.name}」并设为当前播放源，可点击「挑目录」或「同步」"
+                    } else {
+                        "已保存「${entity.name}」配置"
+                    }
                 }
             }
         )
@@ -279,8 +328,9 @@ fun SourcesScreen(
 @Composable
 private fun SourceCard(
     source: DataSourceEntity,
+    isActive: Boolean,
     isSyncing: Boolean,
-    onToggleEnabled: (Boolean) -> Unit,
+    onSelectActive: () -> Unit,
     onBrowse: () -> Unit,
     onSync: () -> Unit,
     onEdit: () -> Unit,
@@ -296,7 +346,7 @@ private fun SourceCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = source.name,
                         style = MaterialTheme.typography.titleMedium,
@@ -317,7 +367,16 @@ private fun SourceCard(
                         )
                     }
                 }
-                Switch(checked = source.enabled, onCheckedChange = onToggleEnabled)
+                FilterChip(
+                    selected = isActive,
+                    onClick = onSelectActive,
+                    leadingIcon = if (isActive) {
+                        { Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    } else null,
+                    label = {
+                        Text(if (isActive) "当前播放源" else "设为播放源", fontSize = 12.sp)
+                    }
+                )
             }
 
             Spacer(Modifier.height(10.dp))

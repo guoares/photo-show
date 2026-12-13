@@ -1,10 +1,11 @@
 package com.guoares.photoshow.ui.slideshow
 
+import android.content.Context
 import android.os.Build
 import android.view.LayoutInflater
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -59,10 +60,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +97,7 @@ import androidx.media3.ui.PlayerView
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import coil.size.Scale
 import com.guoares.photoshow.PhotoShowApp
 import com.guoares.photoshow.R
@@ -100,13 +105,21 @@ import com.guoares.photoshow.data.local.MediaItemEntity
 import com.guoares.photoshow.domain.model.ClockPosition
 import com.guoares.photoshow.domain.model.MediaType
 import com.guoares.photoshow.domain.model.NightSleepMode
+import com.guoares.photoshow.domain.model.PhotoQualityMode
 import com.guoares.photoshow.domain.model.PortraitDisplayMode
 import com.guoares.photoshow.domain.model.SlideFrame
 import com.guoares.photoshow.domain.model.SlideshowSettings
+import com.guoares.photoshow.domain.model.VideoPlaybackMode
 import com.guoares.photoshow.media.ConnectorMedia3DataSource
 import com.guoares.photoshow.media.MediaImageRequest
 import com.guoares.photoshow.media.StackBlurTransformation
+import com.guoares.photoshow.util.SlideStageController
+import com.guoares.photoshow.util.SlideStageSnapshot
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -133,25 +146,80 @@ fun SlideshowScreen(
     onNavigateSources: () -> Unit,
     onNavigateBrowser: () -> Unit,
     onNavigateSettings: () -> Unit,
+    onClearDateFilter: () -> Unit = {},
     onExitDream: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val config = LocalConfiguration.current
+    val localDensity = LocalDensity.current
+    val maxPxW = with(localDensity) { config.screenWidthDp.dp.roundToPx().coerceIn(800, 1920) }
+    val maxPxH = with(localDensity) { config.screenHeightDp.dp.roundToPx().coerceIn(600, 1440) }
     var hudVisible by remember { mutableStateOf(false) }
 
-    // Preload next slide into Coil cache
-    LaunchedEffect(uiState.nextFrame?.stableKey) {
+    // Preload next slide (main image + blur backdrop) with exact rendering request parameters
+    LaunchedEffect(
+        uiState.nextFrame?.stableKey,
+        uiState.settings.photoQualityMode,
+        uiState.settings.videoPlaybackMode,
+        uiState.settings.portraitMode,
+        maxPxW,
+        maxPxH
+    ) {
         val next = uiState.nextFrame ?: return@LaunchedEffect
-        val items = when (next) {
-            is SlideFrame.Single -> if (next.item.mediaType == MediaType.PHOTO) listOf(next.item) else emptyList()
-            is SlideFrame.DualPortrait -> listOf(next.left, next.right)
-        }
-        items.forEach { item ->
-            val req = ImageRequest.Builder(context)
-                .data(MediaImageRequest(item, preferThumbnail = false))
-                .size(1920, 1200)
-                .scale(Scale.FIT)
-                .build()
-            imageLoader.enqueue(req)
+        val posterOnly = uiState.settings.videoPlaybackMode == VideoPlaybackMode.POSTER_ONLY
+        val useBlurBackdrop = uiState.settings.portraitMode == PortraitDisplayMode.BLUR_AMBIENT ||
+            uiState.settings.portraitMode == PortraitDisplayMode.DUAL_SIDE_BY_SIDE
+        when (next) {
+            is SlideFrame.Single -> {
+                val isPhoto = next.item.mediaType == MediaType.PHOTO
+                if (isPhoto || posterOnly) {
+                    imageLoader.enqueue(
+                        buildSingleMainImageRequest(
+                            context = context,
+                            item = next.item,
+                            maxPxW = maxPxW,
+                            maxPxH = maxPxH,
+                            portraitMode = uiState.settings.portraitMode,
+                            photoQuality = uiState.settings.photoQualityMode,
+                            forceThumbnail = !isPhoto
+                        )
+                    )
+                    if (useBlurBackdrop) {
+                        imageLoader.enqueue(
+                            buildBlurBackdropImageRequest(
+                                context = context,
+                                item = next.item,
+                                radius = 14,
+                                darkOverlayAlpha = 0x52
+                            )
+                        )
+                    }
+                }
+            }
+            is SlideFrame.DualPortrait -> {
+                imageLoader.enqueue(
+                    buildBlurBackdropImageRequest(
+                        context = context,
+                        item = next.left,
+                        radius = 16,
+                        darkOverlayAlpha = 0x58
+                    )
+                )
+                imageLoader.enqueue(
+                    buildDualPortraitCardImageRequest(
+                        context = context,
+                        item = next.left,
+                        photoQuality = uiState.settings.photoQualityMode
+                    )
+                )
+                imageLoader.enqueue(
+                    buildDualPortraitCardImageRequest(
+                        context = context,
+                        item = next.right,
+                        photoQuality = uiState.settings.photoQualityMode
+                    )
+                )
+            }
         }
     }
 
@@ -202,15 +270,22 @@ fun SlideshowScreen(
     ) {
         val currentFrame = uiState.currentFrame
         if (currentFrame == null) {
+            val hasDateFilter = uiState.settings.filterStartDate.isNotBlank() ||
+                uiState.settings.filterEndDate.isNotBlank()
             EmptyGalleryView(
                 isSyncing = uiState.isSyncing,
+                activeSourceName = uiState.activeSourceName,
+                totalItemsBeforeFilter = uiState.totalItemsBeforeFilter,
+                hasDateFilter = hasDateFilter,
+                onClearDateFilter = onClearDateFilter,
                 onNavigateSources = onNavigateSources,
                 onNavigateBrowser = onNavigateBrowser,
                 onSyncNow = onSyncNow
             )
         } else {
             val isCurrentVideo = currentFrame is SlideFrame.Single && currentFrame.item.mediaType == MediaType.VIDEO
-            if (isCurrentVideo) {
+            val playVideoStream = isCurrentVideo && uiState.settings.videoPlaybackMode != VideoPlaybackMode.POSTER_ONLY
+            if (playVideoStream) {
                 val videoItem = (currentFrame as SlideFrame.Single).item
                 VideoSlideView(
                     item = videoItem,
@@ -220,31 +295,15 @@ fun SlideshowScreen(
                     onError = { onVideoError(videoItem.name) }
                 )
             } else {
-                Crossfade(
-                    targetState = currentFrame,
-                    animationSpec = tween(durationMillis = 850),
-                    label = "slideCrossfade"
-                ) { frame ->
-                    when (frame) {
-                        is SlideFrame.Single -> {
-                            SinglePhotoSlideView(
-                                item = frame.item,
-                                settings = uiState.settings,
-                                animateKenBurns = uiState.isPlayingActive && uiState.settings.kenBurnsEnabled,
-                                imageLoader = imageLoader,
-                                onDimensions = onImageDimensions
-                            )
-                        }
-                        is SlideFrame.DualPortrait -> {
-                            DualPortraitSlideView(
-                                left = frame.left,
-                                right = frame.right,
-                                imageLoader = imageLoader,
-                                onDimensions = onImageDimensions
-                            )
-                        }
-                    }
-                }
+                SlideDissolveStage(
+                    currentFrame = currentFrame,
+                    settings = uiState.settings,
+                    maxPxW = maxPxW,
+                    maxPxH = maxPxH,
+                    animateKenBurns = uiState.isPlayingActive && uiState.settings.kenBurnsEnabled,
+                    imageLoader = imageLoader,
+                    onDimensions = onImageDimensions
+                )
             }
 
             // Clock + Lunar + Weather overlay
@@ -274,6 +333,7 @@ fun SlideshowScreen(
             if (uiState.settings.showExifInfo) {
                 ExifInfoOverlay(
                     frame = currentFrame,
+                    posterOnly = uiState.settings.videoPlaybackMode == VideoPlaybackMode.POSTER_ONLY,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(28.dp)
@@ -402,35 +462,156 @@ fun SlideshowScreen(
 }
 
 @Composable
-private fun SinglePhotoSlideView(
-    item: MediaItemEntity,
+private fun SlideDissolveStage(
+    currentFrame: SlideFrame,
     settings: SlideshowSettings,
+    maxPxW: Int,
+    maxPxH: Int,
     animateKenBurns: Boolean,
     imageLoader: ImageLoader,
     onDimensions: (MediaItemEntity, Int, Int) -> Unit
 ) {
+    var stageSnapshot by remember {
+        mutableStateOf(SlideStageController.syncTarget(SlideStageSnapshot(), currentFrame))
+    }
+    if (stageSnapshot.layers.lastOrNull()?.stableKey != currentFrame.stableKey ||
+        stageSnapshot.layers.lastOrNull()?.frame != currentFrame
+    ) {
+        stageSnapshot = SlideStageController.syncTarget(stageSnapshot, currentFrame)
+    }
+
+    val topLayerId = stageSnapshot.layers.lastOrNull()?.layerId
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        for (layer in stageSnapshot.layers) {
+            key(layer.layerId) {
+                val alphaAnim = remember { Animatable(if (layer.startOpaque) 1f else 0f) }
+                var contentReady by remember { mutableStateOf(layer.startOpaque) }
+                val isTopTarget = layer.layerId == topLayerId
+
+                LaunchedEffect(isTopTarget) {
+                    if (!isTopTarget) return@LaunchedEffect
+                    if (!contentReady) {
+                        withTimeoutOrNull(1200L) {
+                            snapshotFlow { contentReady }.first { it }
+                        }
+                    }
+                    if (alphaAnim.value < 1f) {
+                        alphaAnim.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 850, easing = LinearEasing)
+                        )
+                    }
+                    stageSnapshot = SlideStageController.onLayerOpaque(stageSnapshot, layer.layerId)
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = alphaAnim.value }
+                ) {
+                    when (val frame = layer.frame) {
+                        is SlideFrame.Single -> {
+                            SinglePhotoSlideView(
+                                item = frame.item,
+                                settings = settings,
+                                maxPxW = maxPxW,
+                                maxPxH = maxPxH,
+                                animateKenBurns = animateKenBurns,
+                                forceThumbnail = frame.item.mediaType == MediaType.VIDEO,
+                                imageLoader = imageLoader,
+                                onDimensions = onDimensions,
+                                onSlideReady = { contentReady = true }
+                            )
+                        }
+                        is SlideFrame.DualPortrait -> {
+                            DualPortraitSlideView(
+                                left = frame.left,
+                                right = frame.right,
+                                photoQuality = settings.photoQualityMode,
+                                imageLoader = imageLoader,
+                                onDimensions = onDimensions,
+                                onSlideReady = { contentReady = true }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildSingleMainImageRequest(
+    context: Context,
+    item: MediaItemEntity,
+    maxPxW: Int,
+    maxPxH: Int,
+    portraitMode: PortraitDisplayMode,
+    photoQuality: PhotoQualityMode,
+    forceThumbnail: Boolean
+): ImageRequest {
+    val scale = if (portraitMode == PortraitDisplayMode.CENTER_CROP) Scale.FILL else Scale.FIT
+    return ImageRequest.Builder(context)
+        .data(
+            MediaImageRequest(
+                item = item,
+                preferThumbnail = forceThumbnail,
+                photoQuality = photoQuality
+            )
+        )
+        .size(maxPxW, maxPxH)
+        .scale(scale)
+        .precision(Precision.INEXACT)
+        .build()
+}
+
+private fun buildBlurBackdropImageRequest(
+    context: Context,
+    item: MediaItemEntity,
+    radius: Int,
+    darkOverlayAlpha: Int
+): ImageRequest {
+    return ImageRequest.Builder(context)
+        .data(MediaImageRequest(item, preferThumbnail = true))
+        .size(256, 256)
+        .scale(Scale.FILL)
+        .precision(Precision.INEXACT)
+        .transformations(
+            StackBlurTransformation(
+                radius = radius,
+                maxEdgePx = 128,
+                darkOverlayAlpha = darkOverlayAlpha
+            )
+        )
+        .build()
+}
+
+private fun buildDualPortraitCardImageRequest(
+    context: Context,
+    item: MediaItemEntity,
+    photoQuality: PhotoQualityMode
+): ImageRequest {
+    return ImageRequest.Builder(context)
+        .data(MediaImageRequest(item, preferThumbnail = false, photoQuality = photoQuality))
+        .size(1200, 1440)
+        .scale(Scale.FILL)
+        .precision(Precision.INEXACT)
+        .build()
+}
+
+@Composable
+private fun SinglePhotoSlideView(
+    item: MediaItemEntity,
+    settings: SlideshowSettings,
+    maxPxW: Int,
+    maxPxH: Int,
+    animateKenBurns: Boolean,
+    forceThumbnail: Boolean = false,
+    imageLoader: ImageLoader,
+    onDimensions: (MediaItemEntity, Int, Int) -> Unit,
+    onSlideReady: () -> Unit = {}
+) {
     val context = LocalContext.current
-    val config = LocalConfiguration.current
-    val density = LocalDensity.current
-    val maxPxW = with(density) { config.screenWidthDp.dp.roundToPx().coerceIn(800, 1920) }
-    val maxPxH = with(density) { config.screenHeightDp.dp.roundToPx().coerceIn(600, 1440) }
-
-    val blurRequest = remember(item.id) {
-        ImageRequest.Builder(context)
-            .data(MediaImageRequest(item, preferThumbnail = true))
-            .size(256, 256)
-            .transformations(StackBlurTransformation(radius = 14, maxEdgePx = 128, darkOverlayAlpha = 0x52))
-            .build()
-    }
-
-    val mainRequest = remember(item.id, maxPxW, maxPxH) {
-        ImageRequest.Builder(context)
-            .data(MediaImageRequest(item, preferThumbnail = false))
-            .size(maxPxW, maxPxH)
-            .scale(Scale.FIT)
-            .build()
-    }
-
     val useBlurBackdrop = settings.portraitMode == PortraitDisplayMode.BLUR_AMBIENT ||
         settings.portraitMode == PortraitDisplayMode.DUAL_SIDE_BY_SIDE
     val fgScale = if (settings.portraitMode == PortraitDisplayMode.CENTER_CROP) {
@@ -439,31 +620,75 @@ private fun SinglePhotoSlideView(
         ContentScale.Fit
     }
 
-    val kenBurnsScale = remember(item.id) { androidx.compose.animation.core.Animatable(1f) }
-    val kenBurnsOffsetX = remember(item.id) { androidx.compose.animation.core.Animatable(0f) }
+    val blurRequest = remember(item.id, item.modifiedAt) {
+        buildBlurBackdropImageRequest(
+            context = context,
+            item = item,
+            radius = 14,
+            darkOverlayAlpha = 0x52
+        )
+    }
+
+    val mainRequest = remember(
+        item.id,
+        item.modifiedAt,
+        maxPxW,
+        maxPxH,
+        settings.portraitMode,
+        settings.photoQualityMode,
+        forceThumbnail
+    ) {
+        buildSingleMainImageRequest(
+            context = context,
+            item = item,
+            maxPxW = maxPxW,
+            maxPxH = maxPxH,
+            portraitMode = settings.portraitMode,
+            photoQuality = settings.photoQualityMode,
+            forceThumbnail = forceThumbnail
+        )
+    }
+
+    var mainReady by remember(item.id) { mutableStateOf(false) }
+    var blurReady by remember(item.id) { mutableStateOf(!useBlurBackdrop) }
+    val effectiveBlurReady = blurReady || !useBlurBackdrop
+    val currentOnSlideReady by rememberUpdatedState(onSlideReady)
+
+    LaunchedEffect(item.id, mainReady, effectiveBlurReady) {
+        if (mainReady) {
+            if (!effectiveBlurReady) {
+                delay(180L)
+            }
+            currentOnSlideReady()
+        }
+    }
+
+    val kenBurnsScale = remember(item.id) { Animatable(1f) }
+    val kenBurnsOffsetX = remember(item.id) { Animatable(0f) }
     val targetPan = remember(item.id) { if ((item.id.hashCode() and 1) == 0) 18f else -18f }
 
     LaunchedEffect(item.id, animateKenBurns, settings.intervalSeconds) {
         if (animateKenBurns) {
-            val durMs = (settings.intervalSeconds.coerceAtLeast(3) * 1000)
-            kenBurnsScale.snapTo(1.0f)
+            val durMs = settings.intervalSeconds.coerceAtLeast(3) * 1000
+            kenBurnsScale.snapTo(1f)
             kenBurnsOffsetX.snapTo(0f)
-            kenBurnsScale.animateTo(
-                targetValue = 1.09f,
-                animationSpec = tween(durationMillis = durMs, easing = LinearEasing)
-            )
+            coroutineScope {
+                launch {
+                    kenBurnsScale.animateTo(
+                        targetValue = 1.09f,
+                        animationSpec = tween(durationMillis = durMs, easing = LinearEasing)
+                    )
+                }
+                launch {
+                    kenBurnsOffsetX.animateTo(
+                        targetValue = targetPan,
+                        animationSpec = tween(durationMillis = durMs, easing = LinearEasing)
+                    )
+                }
+            }
         } else {
             kenBurnsScale.snapTo(1f)
             kenBurnsOffsetX.snapTo(0f)
-        }
-    }
-    LaunchedEffect(item.id, animateKenBurns) {
-        if (animateKenBurns) {
-            val durMs = (settings.intervalSeconds.coerceAtLeast(3) * 1000)
-            kenBurnsOffsetX.animateTo(
-                targetValue = targetPan,
-                animationSpec = tween(durationMillis = durMs, easing = LinearEasing)
-            )
         }
     }
 
@@ -474,6 +699,14 @@ private fun SinglePhotoSlideView(
                 imageLoader = imageLoader,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onSuccess = {
+                    blurReady = true
+                    if (mainReady) currentOnSlideReady()
+                },
+                onError = {
+                    blurReady = true
+                    if (mainReady) currentOnSlideReady()
+                },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -484,8 +717,14 @@ private fun SinglePhotoSlideView(
             contentDescription = item.name,
             contentScale = fgScale,
             onSuccess = { state ->
+                mainReady = true
+                if (effectiveBlurReady) currentOnSlideReady()
                 val d = state.result.drawable
                 onDimensions(item, d.intrinsicWidth, d.intrinsicHeight)
+            },
+            onError = {
+                mainReady = true
+                if (effectiveBlurReady) currentOnSlideReady()
             },
             modifier = Modifier
                 .fillMaxSize()
@@ -502,16 +741,33 @@ private fun SinglePhotoSlideView(
 private fun DualPortraitSlideView(
     left: MediaItemEntity,
     right: MediaItemEntity,
+    photoQuality: PhotoQualityMode,
     imageLoader: ImageLoader,
-    onDimensions: (MediaItemEntity, Int, Int) -> Unit
+    onDimensions: (MediaItemEntity, Int, Int) -> Unit,
+    onSlideReady: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val blurRequest = remember(left.id) {
-        ImageRequest.Builder(context)
-            .data(MediaImageRequest(left, preferThumbnail = true))
-            .size(256, 256)
-            .transformations(StackBlurTransformation(radius = 16, maxEdgePx = 128, darkOverlayAlpha = 0x58))
-            .build()
+    val blurRequest = remember(left.id, left.modifiedAt) {
+        buildBlurBackdropImageRequest(
+            context = context,
+            item = left,
+            radius = 16,
+            darkOverlayAlpha = 0x58
+        )
+    }
+
+    var blurReady by remember(left.id) { mutableStateOf(false) }
+    var leftReady by remember(left.id) { mutableStateOf(false) }
+    var rightReady by remember(right.id) { mutableStateOf(false) }
+    val currentOnSlideReady by rememberUpdatedState(onSlideReady)
+
+    LaunchedEffect(left.id, right.id, leftReady, rightReady, blurReady) {
+        if (leftReady && rightReady) {
+            if (!blurReady) {
+                delay(180L)
+            }
+            currentOnSlideReady()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -520,6 +776,14 @@ private fun DualPortraitSlideView(
             imageLoader = imageLoader,
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            onSuccess = {
+                blurReady = true
+                if (leftReady && rightReady) currentOnSlideReady()
+            },
+            onError = {
+                blurReady = true
+                if (leftReady && rightReady) currentOnSlideReady()
+            },
             modifier = Modifier.fillMaxSize()
         )
         Row(
@@ -531,14 +795,24 @@ private fun DualPortraitSlideView(
         ) {
             PortraitFrameCard(
                 item = left,
+                photoQuality = photoQuality,
                 imageLoader = imageLoader,
                 onDimensions = onDimensions,
+                onReady = {
+                    leftReady = true
+                    if (rightReady && blurReady) currentOnSlideReady()
+                },
                 modifier = Modifier.weight(1f).fillMaxHeight()
             )
             PortraitFrameCard(
                 item = right,
+                photoQuality = photoQuality,
                 imageLoader = imageLoader,
                 onDimensions = onDimensions,
+                onReady = {
+                    rightReady = true
+                    if (leftReady && blurReady) currentOnSlideReady()
+                },
                 modifier = Modifier.weight(1f).fillMaxHeight()
             )
         }
@@ -548,17 +822,19 @@ private fun DualPortraitSlideView(
 @Composable
 private fun PortraitFrameCard(
     item: MediaItemEntity,
+    photoQuality: PhotoQualityMode,
     imageLoader: ImageLoader,
     onDimensions: (MediaItemEntity, Int, Int) -> Unit,
+    onReady: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val request = remember(item.id) {
-        ImageRequest.Builder(context)
-            .data(MediaImageRequest(item, preferThumbnail = false))
-            .size(1200, 1440)
-            .scale(Scale.FIT)
-            .build()
+    val request = remember(item.id, item.modifiedAt, photoQuality) {
+        buildDualPortraitCardImageRequest(
+            context = context,
+            item = item,
+            photoQuality = photoQuality
+        )
     }
     Box(
         modifier = modifier
@@ -572,7 +848,11 @@ private fun PortraitFrameCard(
             contentDescription = item.name,
             contentScale = ContentScale.Crop,
             onSuccess = { s ->
+                onReady()
                 onDimensions(item, s.result.drawable.intrinsicWidth, s.result.drawable.intrinsicHeight)
+            },
+            onError = {
+                onReady()
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -730,14 +1010,15 @@ private fun ClockAndWeatherOverlay(
 @Composable
 private fun ExifInfoOverlay(
     frame: SlideFrame,
+    posterOnly: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val label = remember(frame) {
+    val label = remember(frame, posterOnly) {
         when (frame) {
-            is SlideFrame.Single -> formatItemLabel(frame.item)
+            is SlideFrame.Single -> formatItemLabel(frame.item, posterOnly)
             is SlideFrame.DualPortrait -> {
-                val leftText = formatItemLabel(frame.left)
-                val rightText = formatItemLabel(frame.right)
+                val leftText = formatItemLabel(frame.left, posterOnly)
+                val rightText = formatItemLabel(frame.right, posterOnly)
                 listOf(leftText, rightText).filter { it.isNotBlank() }.distinct().joinToString("   |   ")
             }
         }
@@ -758,14 +1039,18 @@ private fun ExifInfoOverlay(
     }
 }
 
-private fun formatItemLabel(item: MediaItemEntity): String {
+private fun formatItemLabel(item: MediaItemEntity, posterOnly: Boolean = false): String {
     val ts = if (item.takenAt > 0L) item.takenAt else item.modifiedAt
     val dateStr = if (ts > 0L) {
         Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("yyyy年MM月dd日"))
     } else ""
     val loc = item.locationText.orEmpty()
-    val typeTag = if (item.mediaType == MediaType.VIDEO) "视频 · " else ""
+    val typeTag = when {
+        item.mediaType == MediaType.VIDEO && posterOnly -> "视频封面 · "
+        item.mediaType == MediaType.VIDEO -> "视频 · "
+        else -> ""
+    }
     return when {
         dateStr.isNotBlank() && loc.isNotBlank() -> "$typeTag$dateStr · $loc"
         dateStr.isNotBlank() -> "$typeTag$dateStr"
@@ -862,10 +1147,15 @@ private fun FloatingControlBar(
 @Composable
 private fun EmptyGalleryView(
     isSyncing: Boolean,
+    activeSourceName: String?,
+    totalItemsBeforeFilter: Int,
+    hasDateFilter: Boolean,
+    onClearDateFilter: () -> Unit,
     onNavigateSources: () -> Unit,
     onNavigateBrowser: () -> Unit,
     onSyncNow: () -> Unit
 ) {
+    val isFilterEmpty = activeSourceName != null && totalItemsBeforeFilter > 0
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -893,31 +1183,53 @@ private fun EmptyGalleryView(
                 )
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = "欢迎使用 PhotoShow 电子相册",
+                    text = if (isFilterEmpty) {
+                        "当前筛选条件下暂无匹配媒体"
+                    } else {
+                        "欢迎使用 PhotoShow 电子相册"
+                    },
                     style = MaterialTheme.typography.headlineSmall,
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "支持家庭 NAS（SMB / WebDAV / Immich / 群晖 Photos）、国内云盘（移动云盘 / 天翼云盘 / 阿里云盘 / 百度 / 115 / Alist）与平板本地相册",
+                    text = if (isFilterEmpty) {
+                        "当前数据源「$activeSourceName」共有 $totalItemsBeforeFilter 项已索引媒体，请放宽拍摄日期范围或调整人物/地点/视频筛选条件"
+                    } else {
+                        "支持家庭 NAS（SMB / WebDAV / MT Photos / Immich / 群晖 Photos）、国内云盘（移动云盘 / 天翼云盘 / 阿里云盘 / 百度 / 115 / Alist）与平板本地相册"
+                    },
                     color = Color(0xFFA8B1C2),
                     fontSize = 15.sp
                 )
                 Spacer(Modifier.height(28.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Button(
-                        onClick = onNavigateSources,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE8B86D))
-                    ) {
-                        Icon(Icons.Default.Storage, contentDescription = null, tint = Color(0xFF1A1408))
-                        Spacer(Modifier.width(8.dp))
-                        Text("添加 NAS / 云盘数据源", color = Color(0xFF1A1408), fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedButton(onClick = onNavigateBrowser) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color.White)
-                        Spacer(Modifier.width(8.dp))
-                        Text("浏览并挑选目录", color = Color.White)
+                    if (isFilterEmpty && hasDateFilter) {
+                        Button(
+                            onClick = onClearDateFilter,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE8B86D))
+                        ) {
+                            Text("清除拍摄日期限制", color = Color(0xFF1A1408), fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(onClick = onNavigateBrowser) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color.White)
+                            Spacer(Modifier.width(8.dp))
+                            Text("调整联合筛选条件", color = Color.White)
+                        }
+                    } else {
+                        Button(
+                            onClick = onNavigateSources,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE8B86D))
+                        ) {
+                            Icon(Icons.Default.Storage, contentDescription = null, tint = Color(0xFF1A1408))
+                            Spacer(Modifier.width(8.dp))
+                            Text("选择 / 添加数据源", color = Color(0xFF1A1408), fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(onClick = onNavigateBrowser) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color.White)
+                            Spacer(Modifier.width(8.dp))
+                            Text("浏览并设置筛选", color = Color.White)
+                        }
                     }
                     OutlinedButton(onClick = onSyncNow, enabled = !isSyncing) {
                         Icon(Icons.Default.Refresh, contentDescription = null, tint = Color(0xFF6BA6D8))

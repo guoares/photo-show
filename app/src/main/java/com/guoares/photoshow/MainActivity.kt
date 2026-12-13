@@ -102,7 +102,8 @@ class MainActivity : ComponentActivity() {
                             onWakeOverlayTap = slideshowViewModel::wakeTemporarilyFromNightOverlay,
                             onNavigateSources = { navController.navigate(ROUTE_SOURCES) },
                             onNavigateBrowser = { navController.navigate("$ROUTE_BROWSER_BASE/default") },
-                            onNavigateSettings = { navController.navigate(ROUTE_SETTINGS) }
+                            onNavigateSettings = { navController.navigate(ROUTE_SETTINGS) },
+                            onClearDateFilter = slideshowViewModel::clearDateFilter
                         )
                     }
 

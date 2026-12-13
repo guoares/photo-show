@@ -28,7 +28,8 @@ class AppContainer(application: Application) {
         dataSourceDao = database.dataSourceDao(),
         selectedFolderDao = database.selectedFolderDao(),
         mediaItemDao = database.mediaItemDao(),
-        connectorRegistry = connectorRegistry
+        connectorRegistry = connectorRegistry,
+        settingsRepository = settingsRepository
     )
     val imageLoader: ImageLoader = PhotoShowImageLoaderFactory.create(
         context = application,
@@ -37,7 +38,8 @@ class AppContainer(application: Application) {
     val media3DataSourceFactory: ConnectorMedia3DataSource.Factory =
         ConnectorMedia3DataSource.Factory(
             mediaItemDao = database.mediaItemDao(),
-            connectorRegistry = connectorRegistry
+            connectorRegistry = connectorRegistry,
+            settingsRepository = settingsRepository
         )
     val exifAndGeoExtractor: ExifAndGeoExtractor = ExifAndGeoExtractor(
         context = application,

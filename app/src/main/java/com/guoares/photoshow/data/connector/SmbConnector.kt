@@ -5,10 +5,7 @@ import com.guoares.photoshow.data.local.MediaItemEntity
 import com.guoares.photoshow.data.local.SelectedFolderEntity
 import com.guoares.photoshow.domain.model.RemoteEntry
 import com.guoares.photoshow.domain.model.SourceCredentials
-import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
-import com.hierynomus.mssmb2.SMB2CreateDisposition
-import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
@@ -20,7 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
-import java.util.EnumSet
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -219,14 +215,7 @@ class SmbConnector(
             session = connection.authenticate(createAuthContext())
             share = session.connectShare(shareName) as? DiskShare
                 ?: throw IOException("SMB share $shareName is not a DiskShare")
-            smbFile = share.openFile(
-                smbPath,
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null
-            )
+            smbFile = ReadOnlyDataSourceGuard.openSmbFileReadOnly(share, smbPath)
             val totalSize = smbFile.fileInformation.standardInformation.endOfFile
             val clampedOffset = offset.coerceIn(0L, totalSize)
             val remaining = (totalSize - clampedOffset).coerceAtLeast(0L)

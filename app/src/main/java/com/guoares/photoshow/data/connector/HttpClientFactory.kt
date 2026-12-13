@@ -15,6 +15,7 @@ import javax.net.ssl.X509TrustManager
 class HttpClientFactory {
 
     val defaultClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(ReadOnlyHttpInterceptor())
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)

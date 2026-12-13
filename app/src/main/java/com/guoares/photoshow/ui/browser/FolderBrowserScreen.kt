@@ -65,6 +65,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.guoares.photoshow.PhotoShowApp
 import com.guoares.photoshow.data.connector.MediaFileFilter
+import com.guoares.photoshow.data.connector.MtPhotosParser
 import com.guoares.photoshow.data.local.DataSourceEntity
 import com.guoares.photoshow.data.local.MediaItemEntity
 import com.guoares.photoshow.data.local.SelectedFolderEntity
@@ -274,8 +275,10 @@ fun FolderBrowserScreen(
                     ) {
                         Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
                             val curCrumb = breadcrumbs.lastOrNull()
-                            val curKey = curCrumb?.path?.ifBlank { "/" } ?: "/"
+                            val curRawPath = curCrumb?.path.orEmpty()
+                            val curKey = curRawPath.ifBlank { "/" }
                             val curChecked = curKey in selectedKeys
+                            val hideCurCheckbox = isMtPhotosPureContainer(currentSrc.type, curRawPath, dirEntries)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -287,29 +290,37 @@ fun FolderBrowserScreen(
                                     fontSize = 14.sp,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                FilterChip(
-                                    selected = curChecked,
-                                    onClick = {
-                                        scope.launch {
-                                            val recId = MediaFileFilter.stableId(currentSrc.id, "folder::$curKey")
-                                            if (!curChecked) {
-                                                folderDao.upsert(
-                                                    SelectedFolderEntity(
-                                                        id = recId,
-                                                        sourceId = currentSrc.id,
-                                                        folderPath = curKey,
-                                                        folderId = curKey,
-                                                        displayName = curCrumb?.label ?: currentSrc.name,
-                                                        includeSubfolders = true
+                                if (hideCurCheckbox) {
+                                    Text(
+                                        text = "点击分类进入子项",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    FilterChip(
+                                        selected = curChecked,
+                                        onClick = {
+                                            scope.launch {
+                                                val recId = MediaFileFilter.stableId(currentSrc.id, "folder::$curKey")
+                                                if (!curChecked) {
+                                                    folderDao.upsert(
+                                                        SelectedFolderEntity(
+                                                            id = recId,
+                                                            sourceId = currentSrc.id,
+                                                            folderPath = curKey,
+                                                            folderId = curKey,
+                                                            displayName = curCrumb?.label ?: currentSrc.name,
+                                                            includeSubfolders = true
+                                                        )
                                                     )
-                                                )
-                                            } else {
-                                                folderDao.deleteById(recId)
+                                                } else {
+                                                    folderDao.deleteById(recId)
+                                                }
                                             }
-                                        }
-                                    },
-                                    label = { Text(if (curChecked) "已选当前目录" else "勾选当前目录", fontSize = 11.sp) }
-                                )
+                                        },
+                                        label = { Text(if (curChecked) "已选当前目录" else "勾选当前目录", fontSize = 11.sp) }
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(6.dp))
                             HorizontalDivider()
@@ -322,6 +333,7 @@ fun FolderBrowserScreen(
                                     items(dirEntries, key = { it.id }) { dir ->
                                         val dirKey = dir.id.ifBlank { dir.path }
                                         val checked = dirKey in selectedKeys
+                                        val isPureContainer = isMtPhotosContainerRow(currentSrc.type, dirKey)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -345,28 +357,37 @@ fun FolderBrowserScreen(
                                                 modifier = Modifier.weight(1f),
                                                 fontSize = 14.sp
                                             )
-                                            Checkbox(
-                                                checked = checked,
-                                                onCheckedChange = { wantChecked ->
-                                                    scope.launch {
-                                                        val recId = MediaFileFilter.stableId(currentSrc.id, "folder::$dirKey")
-                                                        if (wantChecked) {
-                                                            folderDao.upsert(
-                                                                SelectedFolderEntity(
-                                                                    id = recId,
-                                                                    sourceId = currentSrc.id,
-                                                                    folderPath = dir.path,
-                                                                    folderId = dir.id,
-                                                                    displayName = dir.name,
-                                                                    includeSubfolders = true
+                                            if (isPureContainer) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ChevronRight,
+                                                    contentDescription = "进入",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(end = 8.dp)
+                                                )
+                                            } else {
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = { wantChecked ->
+                                                        scope.launch {
+                                                            val recId = MediaFileFilter.stableId(currentSrc.id, "folder::$dirKey")
+                                                            if (wantChecked) {
+                                                                folderDao.upsert(
+                                                                    SelectedFolderEntity(
+                                                                        id = recId,
+                                                                        sourceId = currentSrc.id,
+                                                                        folderPath = dir.path,
+                                                                        folderId = dir.id,
+                                                                        displayName = dir.name,
+                                                                        includeSubfolders = true
+                                                                    )
                                                                 )
-                                                            )
-                                                        } else {
-                                                            folderDao.deleteById(recId)
+                                                            } else {
+                                                                folderDao.deleteById(recId)
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            )
+                                                )
+                                            }
                                         }
                                         HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
                                     }
@@ -499,9 +520,27 @@ private fun defaultRootFor(source: DataSourceEntity): String {
         SourceType.CLOUD_189 -> source.rootPath.ifBlank { "-11" }
         SourceType.ALIYUN_DRIVE -> source.rootPath.ifBlank { "root" }
         SourceType.PAN_115 -> source.rootPath.ifBlank { "0" }
-        SourceType.IMMICH -> ""
+        SourceType.IMMICH, SourceType.MT_PHOTOS -> ""
         SourceType.SYNOLOGY_PHOTOS -> "0"
         SourceType.LOCAL -> source.hostOrUrl.ifBlank { source.rootPath }.ifBlank { "/storage/emulated/0/DCIM" }
         else -> source.rootPath.ifBlank { "/" }
     }
+}
+
+private fun isMtPhotosPureContainer(
+    sourceType: SourceType,
+    path: String,
+    dirEntries: List<RemoteEntry>
+): Boolean {
+    if (sourceType != SourceType.MT_PHOTOS) return false
+    val clean = path.trim().trim('/')
+    if (clean in MtPhotosParser.PURE_CONTAINER_PATHS) return true
+    return clean.isEmpty() && dirEntries.any {
+        it.id == MtPhotosParser.ROOT_ALBUMS || it.id == MtPhotosParser.ROOT_FOLDERS
+    }
+}
+
+private fun isMtPhotosContainerRow(sourceType: SourceType, entryId: String): Boolean {
+    if (sourceType != SourceType.MT_PHOTOS) return false
+    return entryId.trim().trim('/') in MtPhotosParser.PURE_CONTAINER_PATHS
 }

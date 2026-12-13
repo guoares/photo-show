@@ -71,6 +71,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.guoares.photoshow.PhotoShowApp
+import com.guoares.photoshow.data.connector.MtPhotosAuthMode
+import com.guoares.photoshow.data.connector.MtPhotosConfig
+import com.guoares.photoshow.data.connector.MtPhotosParser
 import com.guoares.photoshow.data.local.DataSourceEntity
 import com.guoares.photoshow.domain.model.SourceCredentials
 import com.guoares.photoshow.domain.model.SourceType
@@ -167,7 +170,7 @@ fun SourcesScreen(
                         Text("尚未配置任何 NAS 或云盘数据源", fontSize = 18.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "支持 SMB、WebDAV/Alist、中国移动云盘 (139)、天翼云盘 (189)、阿里云盘、百度/115、Immich、群晖 Photos 与本地相册",
+                            "支持 SMB、WebDAV/Alist、中国移动云盘 (139)、天翼云盘 (189)、阿里云盘、百度/115、MT Photos、Immich、群晖 Photos 与本地相册",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 14.sp
                         )
@@ -396,33 +399,116 @@ private fun SourceEditorDialog(
     var clientSecret by remember { mutableStateOf(initialCredentials.clientSecret) }
     var cookie by remember { mutableStateOf(initialCredentials.cookie) }
 
+    val initialMtConfig = remember(existing?.id, initialCredentials.extraJson) {
+        if (existing?.type == SourceType.MT_PHOTOS) {
+            MtPhotosParser.parseConfig(initialCredentials)
+        } else {
+            MtPhotosConfig()
+        }
+    }
+    var mtAuthMode by remember(existing?.id) { mutableStateOf(initialMtConfig.authMode) }
+    var mtApiKey by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS && initialMtConfig.authMode == MtPhotosAuthMode.API_KEY) {
+                initialCredentials.token
+            } else ""
+        )
+    }
+    var mtJwtToken by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS && initialMtConfig.authMode == MtPhotosAuthMode.PASSWORD) {
+                initialCredentials.token
+            } else ""
+        )
+    }
+    var mtJwtRefresh by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS && initialMtConfig.authMode == MtPhotosAuthMode.PASSWORD) {
+                initialCredentials.refreshToken
+            } else ""
+        )
+    }
+    var mtOtp by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS) initialCredentials.clientId else ""
+        )
+    }
+    var mtShareInput by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS) initialCredentials.clientSecret else ""
+        )
+    }
+    var mtSharePwd by remember(existing?.id) {
+        mutableStateOf(
+            if (existing?.type == SourceType.MT_PHOTOS && initialMtConfig.authMode == MtPhotosAuthMode.SHARE_LINK) {
+                initialCredentials.password
+            } else ""
+        )
+    }
+
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<Result<String>?>(null) }
 
     fun buildCandidate(): Pair<DataSourceEntity, SourceCredentials> {
         val id = existing?.id ?: UUID.randomUUID().toString()
+        val effectiveHost = if (selectedType == SourceType.MT_PHOTOS &&
+            mtAuthMode == MtPhotosAuthMode.SHARE_LINK &&
+            hostOrUrl.trim().isBlank()
+        ) {
+            MtPhotosParser.parseShareInput(mtShareInput)?.baseUrl.orEmpty()
+        } else {
+            hostOrUrl.trim()
+        }
+        val effectiveRoot = if (selectedType == SourceType.MT_PHOTOS) {
+            ""
+        } else {
+            rootPath.trim().ifBlank { "/" }
+        }
         val entity = DataSourceEntity(
             id = id,
             name = name.trim().ifBlank { selectedType.displayName },
             type = selectedType,
-            hostOrUrl = hostOrUrl.trim(),
+            hostOrUrl = effectiveHost,
             port = portText.trim().toIntOrNull(),
             shareName = shareName.trim(),
-            rootPath = rootPath.trim().ifBlank { "/" },
+            rootPath = effectiveRoot,
             allowSelfSignedSsl = allowSelfSigned,
             enabled = existing?.enabled ?: true,
             lastSyncedAt = existing?.lastSyncedAt ?: 0L,
             mediaCount = existing?.mediaCount ?: 0
         )
-        val creds = SourceCredentials(
-            username = username.trim(),
-            password = password,
-            token = token.trim(),
-            refreshToken = refreshToken.trim(),
-            clientId = clientId.trim(),
-            clientSecret = clientSecret.trim(),
-            cookie = cookie.trim()
-        )
+        val creds = if (selectedType == SourceType.MT_PHOTOS) {
+            val extraJson = MtPhotosParser.encodeConfig(MtPhotosConfig(mtAuthMode))
+            when (mtAuthMode) {
+                MtPhotosAuthMode.API_KEY -> SourceCredentials(
+                    token = mtApiKey.trim(),
+                    extraJson = extraJson
+                )
+                MtPhotosAuthMode.PASSWORD -> SourceCredentials(
+                    username = username.trim(),
+                    password = password,
+                    token = mtJwtToken.trim(),
+                    refreshToken = mtJwtRefresh.trim(),
+                    clientId = mtOtp.trim(),
+                    extraJson = extraJson
+                )
+                MtPhotosAuthMode.SHARE_LINK -> SourceCredentials(
+                    password = mtSharePwd,
+                    clientSecret = mtShareInput.trim(),
+                    extraJson = extraJson
+                )
+            }
+        } else {
+            SourceCredentials(
+                username = username.trim(),
+                password = password,
+                token = token.trim(),
+                refreshToken = refreshToken.trim(),
+                clientId = clientId.trim(),
+                clientSecret = clientSecret.trim(),
+                cookie = cookie.trim()
+            )
+        }
         return entity to creds
     }
 
@@ -459,6 +545,7 @@ private fun SourceEditorDialog(
                                         SourceType.PAN_115 -> "115 网盘"
                                         SourceType.IMMICH -> "Immich 相册"
                                         SourceType.SYNOLOGY_PHOTOS -> "群晖 Photos"
+                                        SourceType.MT_PHOTOS -> "MT Photos 相册"
                                         SourceType.LOCAL -> "平板本地相册"
                                     }
                                     portText = t.defaultPort?.toString().orEmpty()
@@ -466,6 +553,7 @@ private fun SourceEditorDialog(
                                         SourceType.CLOUD_189 -> "-11"
                                         SourceType.ALIYUN_DRIVE -> "root"
                                         SourceType.PAN_115 -> "0"
+                                        SourceType.MT_PHOTOS -> ""
                                         SourceType.LOCAL -> "/storage/emulated/0/DCIM"
                                         else -> "/"
                                     }
@@ -746,6 +834,131 @@ private fun SourceEditorDialog(
                         SelfSignedSwitchRow(allowSelfSigned) { allowSelfSigned = it }
                     }
 
+                    SourceType.MT_PHOTOS -> {
+                        Text(
+                            "MT Photos 鉴权模式",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            MtPhotosAuthMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = mtAuthMode == mode,
+                                    onClick = {
+                                        mtAuthMode = mode
+                                        testResult = null
+                                    },
+                                    label = { Text(mode.label, fontSize = 12.sp) }
+                                )
+                            }
+                        }
+
+                        when (mtAuthMode) {
+                            MtPhotosAuthMode.API_KEY -> {
+                                OutlinedTextField(
+                                    value = hostOrUrl,
+                                    onValueChange = { hostOrUrl = it },
+                                    label = { Text("MT Photos 服务地址") },
+                                    placeholder = { Text("http://192.168.1.10:8063") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = mtApiKey,
+                                    onValueChange = { mtApiKey = it },
+                                    label = { Text("API Key（管理后台获取）") },
+                                    placeholder = { Text("sk_live_...") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            MtPhotosAuthMode.PASSWORD -> {
+                                OutlinedTextField(
+                                    value = hostOrUrl,
+                                    onValueChange = { hostOrUrl = it },
+                                    label = { Text("MT Photos 服务地址") },
+                                    placeholder = { Text("http://192.168.1.10:8063") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = username,
+                                        onValueChange = {
+                                            username = it
+                                            mtJwtToken = ""
+                                            mtJwtRefresh = ""
+                                        },
+                                        label = { Text("用户名") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = password,
+                                        onValueChange = {
+                                            password = it
+                                            mtJwtToken = ""
+                                            mtJwtRefresh = ""
+                                        },
+                                        label = { Text("密码") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = mtOtp,
+                                    onValueChange = { mtOtp = it },
+                                    label = { Text("两步验证码 OTP（未开启可留空）") },
+                                    placeholder = { Text("6位动态验证码") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (mtJwtToken.isNotBlank()) {
+                                    Text(
+                                        text = "已缓存 365 天免密会话，保存后重启平板无需再次登录",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF6DD58C)
+                                    )
+                                }
+                            }
+
+                            MtPhotosAuthMode.SHARE_LINK -> {
+                                OutlinedTextField(
+                                    value = mtShareInput,
+                                    onValueChange = { mtShareInput = it },
+                                    label = { Text("分享链接或分享码（支持相册 / 分享主页 / 文件）") },
+                                    placeholder = { Text("http://192.168.1.10:8063/share/xxx") },
+                                    minLines = 2,
+                                    maxLines = 3,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = hostOrUrl,
+                                    onValueChange = { hostOrUrl = it },
+                                    label = { Text("服务地址（粘贴完整链接可留空自动识别）") },
+                                    placeholder = { Text("http://192.168.1.10:8063") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = mtSharePwd,
+                                    onValueChange = { mtSharePwd = it },
+                                    label = { Text("提取密码（无密码留空）") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+
+                        SelfSignedSwitchRow(allowSelfSigned) { allowSelfSigned = it }
+                    }
+
                     SourceType.LOCAL -> {
                         OutlinedTextField(
                             value = hostOrUrl,
@@ -775,9 +988,22 @@ private fun SourceEditorDialog(
                                 // Save temporary credentials to run testConnection via registry
                                 val tempId = "__test_${entity.id}"
                                 val testEntity = entity.copy(id = tempId)
+                                container.connectorRegistry.invalidate(tempId)
                                 container.credentialStore.save(tempId, creds)
                                 val connector = container.connectorRegistry.getOrCreate(testEntity)
-                                testResult = connector.testConnection()
+                                val res = connector.testConnection()
+                                testResult = res
+                                if (res.isSuccess &&
+                                    selectedType == SourceType.MT_PHOTOS &&
+                                    mtAuthMode == MtPhotosAuthMode.PASSWORD
+                                ) {
+                                    val updated = container.credentialStore.get(tempId)
+                                    if (updated.token.isNotBlank()) {
+                                        mtJwtToken = updated.token
+                                        mtJwtRefresh = updated.refreshToken
+                                        mtOtp = ""
+                                    }
+                                }
                                 container.connectorRegistry.invalidate(tempId)
                                 container.credentialStore.delete(tempId)
                                 testing = false

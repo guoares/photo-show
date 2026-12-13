@@ -76,6 +76,12 @@ enum class SourceType(
         defaultPort = 5000,
         helpHint = "填写群晖 DSM 地址（如 http://192.168.1.10:5000）以及群晖账号密码"
     ),
+    MT_PHOTOS(
+        displayName = "MT Photos 自建相册",
+        category = SourceCategory.SELF_HOSTED,
+        defaultPort = 8063,
+        helpHint = "填写 MT Photos 服务地址（如 http://192.168.1.10:8063），支持 API Key（推荐长期挂机）、账号密码（支持 2FA 与 365 天免重登）或直接粘贴公开分享链接免密接入"
+    ),
     LOCAL(
         displayName = "平板本地 / SD卡目录",
         category = SourceCategory.LOCAL,

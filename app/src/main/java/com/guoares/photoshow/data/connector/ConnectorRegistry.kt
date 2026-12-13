@@ -49,6 +49,9 @@ class ConnectorRegistry(
             }
             SourceType.IMMICH -> ImmichConnector(source, creds, httpClientFactory)
             SourceType.SYNOLOGY_PHOTOS -> SynologyPhotosConnector(source, creds, httpClientFactory)
+            SourceType.MT_PHOTOS -> MtPhotosConnector(source, creds, httpClientFactory) { updated ->
+                credentialStore.save(source.id, updated)
+            }
             SourceType.LOCAL -> LocalFolderConnector(source)
         }
     }

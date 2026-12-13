@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer warm gold photo frame -->
+    <path
+        android:fillColor="#E8B86D"
+        android:pathData="M24,30C24,26.69 26.69,24 30,24L78,24C81.31,24 84,26.69 84,30L84,78C84,81.31 81.31,84 78,84L30,84C26.69,84 24,81.31 24,78Z" />
+    <!-- Inner dark gallery canvas -->
+    <path
+        android:fillColor="#151924"
+        android:pathData="M30,30L78,30L78,74L30,74Z" />
+    <!-- Mountain silhouette -->
+    <path
+        android:fillColor="#5B8FB9"
+        android:pathData="M32,74L47,52L58,64L66,55L76,74Z" />
+    <!-- Sun / Moon glow -->
+    <path
+        android:fillColor="#F4C97A"
+        android:pathData="M65,42m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+</vector>

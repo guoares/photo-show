@@ -1,0 +1,297 @@
+name: Build & Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.2.2). Defaults to v<versionName> from app/build.gradle.kts'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          VERSION_CODE=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "Failed to parse versionName or versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag '$TAG': must match ^v[0-9A-Za-z._-]+$" >&2
+            exit 1
+          fi
+
+          APK_NAME="PhotoShow-${TAG}-release.apk"
+          PRERELEASE="false"
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, prerelease=${PRERELEASE}"
+
+      - name: Prepare signing configuration
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.PHOTOSHOW_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p app/keystore
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > app/keystore/photoshow-release.jks
+            if [ ! -s app/keystore/photoshow-release.jks ]; then
+              echo "Decoded keystore file is empty" >&2
+              exit 1
+            fi
+            echo "mode=release_keystore" >> "$GITHUB_OUTPUT"
+            echo "Using configured release keystore from secrets."
+          else
+            echo "mode=debug_fallback" >> "$GITHUB_OUTPUT"
+            echo "No PHOTOSHOW_KEYSTORE_BASE64 secret configured; using debug fallback signing."
+          fi
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Initialize fallback debug keystore
+        if: steps.signing.outputs.mode == 'debug_fallback'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:validateSigningDebug --stacktrace
+
+      - name: Build release APK
+        shell: bash
+        env:
+          SECRET_STORE_PASSWORD: ${{ secrets.PHOTOSHOW_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.PHOTOSHOW_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.PHOTOSHOW_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SECRET_STORE_PASSWORD" ]; then
+            export PHOTOSHOW_STORE_PASSWORD="$SECRET_STORE_PASSWORD"
+          fi
+          if [ -n "$SECRET_KEY_ALIAS" ]; then
+            export PHOTOSHOW_KEY_ALIAS="$SECRET_KEY_ALIAS"
+          fi
+          if [ -n "$SECRET_KEY_PASSWORD" ]; then
+            export PHOTOSHOW_KEY_PASSWORD="$SECRET_KEY_PASSWORD"
+          fi
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f app/keystore/photoshow-release.jks
+
+      - name: Verify and stage APK
+        id: apk
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "Release APK not found at $RAW_APK" >&2
+            exit 1
+          fi
+
+          if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}/build-tools" ]; then
+            echo "ANDROID_HOME build-tools directory not found" >&2
+            exit 1
+          fi
+
+          if [ -d "${ANDROID_HOME}/build-tools/35.0.0" ]; then
+            BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/35.0.0"
+          else
+            BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)
+          fi
+
+          "${BUILD_TOOLS_DIR}/aapt2" dump badging "$RAW_APK" | head -n 15
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$RAW_APK"
+
+          mkdir -p dist
+          APK_PATH="dist/${APK_NAME}"
+          cp "$RAW_APK" "$APK_PATH"
+
+          APK_BYTES=$(wc -c < "$APK_PATH" | tr -d ' ')
+          APK_MB=$(awk "BEGIN { printf \"%.2f\", ${APK_BYTES} / 1048576 }")
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          echo "path=${APK_PATH}" >> "$GITHUB_OUTPUT"
+          echo "bytes=${APK_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "mb=${APK_MB}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Staged ${APK_PATH}: ${APK_BYTES} bytes (${APK_MB} MB), SHA-256=${APK_SHA256}"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: ${{ steps.apk.outputs.path }}
+          retention-days: 30
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_BYTES: ${{ steps.apk.outputs.bytes }}
+          APK_MB: ${{ steps.apk.outputs.mb }}
+          APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$TAG" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            CHANGELOG_TITLE="变更日志（自 ${PREV_TAG} 起）"
+            CHANGELOG=$(git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..HEAD" | grep -vE '^- ci:' || true)
+          else
+            CHANGELOG_TITLE="主要更新与提交记录"
+            CHANGELOG=$(git log --no-merges --pretty=format:"- %s (%h)" HEAD | grep -vE '^- ci:' || true)
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG="- 构建并发布 ${TAG}"
+          fi
+
+          if [ "$SIGNING_MODE" = "release_keystore" ]; then
+            SIGNING_NOTE="本安装包已使用仓库配置的正式 Release Keystore 签名构建，可直接安装或覆盖升级。"
+          else
+            SIGNING_NOTE="因仓库尚未配置自定义 Release Keystore Secrets（\`PHOTOSHOW_KEYSTORE_BASE64\`），本安装包依据 \`app/build.gradle.kts\` 回退使用默认调试签名构建，可直接安装；若后续启用自定义 Release Keystore 签名，覆盖安装前需先卸载当前版本。"
+          fi
+
+          cat > dist/release-notes.md <<EOF
+          ## PhotoShow ${TAG}
+
+          专为 **Android 7.0+（API 24+）老旧闲置平板 24 小时挂墙 / 桌面摆台** 打造的原生电子相册应用。
+
+          - **包名**：\`com.guoares.photoshow\`
+          - **版本**：\`${TAG}\`（\`versionName: ${VERSION_NAME}\` / \`versionCode: ${VERSION_CODE}\`）
+          - **支持系统**：Android 7.0+（\`minSdk: 24\`，\`targetSdk: 35\`）
+
+          ---
+
+          ### ${CHANGELOG_TITLE}
+
+          ${CHANGELOG}
+
+          ---
+
+          ### 核心能力概览
+
+          - **全局强制只读保护**：网络/SMB/本地全链路只读拦截与静态源码审计单测，确保绝不修改任何数据源文件。
+          - **多协议数据源接入**：支持 **SMB2/SMB3**、**WebDAV**、**MT Photos**、**Immich**、**群晖 Synology Photos**、**中国移动云盘 (139)**、**天翼云盘 (189)**、**阿里云盘**、**百度网盘**、**115 网盘**、**Alist / OpenList** 与本地/SD卡目录。
+          - **老旧平板与桌面摆台优化**：按屏幕分辨率降采样防 OOM、毛玻璃背景与双竖图左右双拼、Media3 零落地视频流式混播、省流画质分层（\`hd\`/\`proxy\`/\`ori\`）、多维联合筛选、时钟/农历/天气挂件与定时休眠/屏保。
+
+          ---
+
+          ### 安装包与校验信息
+
+          | 项目 | 值 |
+          | --- | --- |
+          | 文件名 | \`${APK_NAME}\` |
+          | 文件大小 | \`${APK_BYTES}\` 字节（约 \`${APK_MB} MB\`） |
+          | SHA-256 | \`${APK_SHA256}\` |
+
+          #### 安装与签名说明
+          1. 下载下方附件 \`${APK_NAME}\` 直接在 Android 7.0 及以上设备安装即可。
+          2. ${SIGNING_NOTE}
+          EOF
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "PhotoShow ${TAG}" --notes-file dist/release-notes.md
+          else
+            echo "Creating release $TAG..."
+            ARGS=(--target "${GITHUB_SHA}" --title "PhotoShow ${TAG}" --notes-file dist/release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            else
+              ARGS+=(--latest)
+            fi
+            gh release create "$TAG" "$APK_PATH" "${ARGS[@]}"
+          fi
